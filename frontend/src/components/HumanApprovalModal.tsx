@@ -5,7 +5,7 @@ import { approveTasks } from '../services/api';
 interface HumanApprovalModalProps {
   meetingId: string;
   pipelineResult: PipelineResult;
-  onApproved: () => void;
+  onApproved: (approvedTasks?: EnrichedTask[]) => void;
 }
 
 export const HumanApprovalModal: React.FC<HumanApprovalModalProps> = ({ meetingId, pipelineResult, onApproved }) => {
@@ -30,10 +30,10 @@ export const HumanApprovalModal: React.FC<HumanApprovalModalProps> = ({ meetingI
     setSubmitting(true);
     try {
       await approveTasks(meetingId, tasks);
-      onApproved();
+      onApproved(tasks);
     } catch (err) {
       console.warn('Backend unavailable, completing commit locally:', err);
-      onApproved();
+      onApproved(tasks);
     } finally {
       setSubmitting(false);
     }

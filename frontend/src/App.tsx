@@ -14,7 +14,15 @@ import { MeetingResponse, EnrichedTask, MeetingRecord, DashboardStats } from './
 export default function App() {
   const [activeTab, setActiveTab] = useState<string>('capture');
   const [stats, setStats] = useState<DashboardStats | null>(null);
-  const [tasks, setTasks] = useState<EnrichedTask[]>([]);
+  const initialTasks: EnrichedTask[] = [
+    { id: 't-101', task: 'Develop Authentication & JWT Module', owner: 'Rahul', assigned_by: 'Alex', deadline: '2026-07-31', priority: 'High', confidence: 0.95, status: 'Completed', item_type: 'Action Item', cross_meeting_note: 'Completed during previous sprint.' },
+    { id: 't-102', task: 'Design Initial PostgreSQL Database Schema', owner: 'Priya', assigned_by: 'Alex', deadline: '2026-07-28', priority: 'High', confidence: 0.92, status: 'Completed', item_type: 'Action Item', cross_meeting_note: 'Completed and committed to repo.' },
+    { id: 't-103', task: 'Improve prompt templates by Friday', owner: 'Kevin', assigned_by: 'Alex', deadline: '2026-07-31', priority: 'High', confidence: 0.96, status: 'Pending', item_type: 'Action Item', context: 'Alex: Kevin, please improve prompt templates by Friday.' },
+    { id: 't-104', task: 'Measure page load times and verify disaster recovery', owner: 'Priya', assigned_by: 'Alex', deadline: '2026-07-28', priority: 'High', confidence: 0.94, status: 'In Progress', item_type: 'Action Item', context: 'Priya: Measure page load times and verify disaster recovery before Tuesday.' },
+    { id: 't-105', task: 'Configure Redis Celery Worker Pipeline', owner: 'Alex', assigned_by: 'Alex', deadline: '2026-07-29', priority: 'High', confidence: 0.85, status: 'Blocked', item_type: 'Action Item', cross_meeting_note: 'Blocked waiting for infrastructure setup.' },
+  ];
+
+  const [tasks, setTasks] = useState<EnrichedTask[]>(initialTasks);
   const [meetings, setMeetings] = useState<MeetingRecord[]>([]);
   const [isSearchOpen, setIsSearchOpen] = useState<boolean>(false);
   const [isCopilotOpen, setIsCopilotOpen] = useState<boolean>(false);
@@ -50,9 +58,15 @@ export default function App() {
         fetchMeetings(),
         fetchDashboardStats(),
       ]);
-      setTasks(tData);
-      setMeetings(mData);
-      setStats(sData);
+      if (tData && tData.length > 0) {
+        setTasks(tData);
+      }
+      if (mData && mData.length > 0) {
+        setMeetings(mData);
+      }
+      if (sData) {
+        setStats(sData);
+      }
     } catch (err) {
       console.error('Error fetching dashboard data:', err);
     }
@@ -77,14 +91,22 @@ export default function App() {
   const handlePipelineComplete = async (data: MeetingResponse) => {
     setPendingMeeting(data);
     if (data.pipeline_result.tasks) {
-      setTasks(data.pipeline_result.tasks);
+      const pendingTasks = data.pipeline_result.tasks;
+      setTasks(prev => [...pendingTasks, ...prev.filter(pt => !pendingTasks.some(p => p.id === pt.id))]);
     }
     await loadData();
     setActiveTab('approval');
   };
 
-  const handleApproved = async () => {
+  const handleApproved = async (approvedTasks?: EnrichedTask[]) => {
     setPendingMeeting(null);
+    if (approvedTasks && approvedTasks.length > 0) {
+      const activeApproved = approvedTasks.map(t => ({ ...t, status: t.status === 'Pending Approval' ? 'Pending' : t.status }));
+      setTasks(prev => {
+        const remaining = prev.filter(pt => !activeApproved.some(a => a.id === pt.id));
+        return [...activeApproved, ...remaining];
+      });
+    }
     await loadData();
     setActiveTab('board');
   };

@@ -1,6 +1,7 @@
 import { MeetingResponse, EnrichedTask, DashboardStats, MeetingRecord } from '../types';
 
-const API_BASE = 'http://127.0.0.1:8000/api';
+const isLocal = typeof window !== 'undefined' && (window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1');
+const API_BASE = isLocal ? 'http://127.0.0.1:8000/api' : 'https://smartmeet-ai-4ths.onrender.com/api';
 
 export async function uploadMeeting(title: string, transcript?: string, file?: File): Promise<MeetingResponse> {
   const formData = new FormData();
