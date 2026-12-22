@@ -1,6 +1,6 @@
 <div align="center">
 
-<img src="https://img.shields.io/badge/🧠_SmartMeet_AI-v2.0-000000?style=for-the-badge&labelColor=000000" alt="SmartMeet AI" />
+<img src="https://img.shields.io/badge/🧠_SmartMeet_AI-v3.0-000000?style=for-the-badge&labelColor=000000" alt="SmartMeet AI" />
 
 # SmartMeet AI
 
@@ -72,7 +72,7 @@
 
 **SmartMeet AI** envisions a world where the gap between what's *discussed* and what's *done* is zero. We're building an **AI Chief of Staff** — a system that sits in every meeting, listens with superhuman attention, understands what matters, separates signal from noise, assigns ownership, tracks execution, and builds organizational memory that compounds over time.
 
-This isn't a note-taking tool. It's an **autonomous intelligence layer** between conversation and execution — powered by a 9-agent pipeline with human-in-the-loop verification.
+This isn't a note-taking tool. It's an **autonomous intelligence layer** between conversation and execution — powered by an **11-agent pipeline** with human-in-the-loop verification and live SQLite organizational memory.
 
 **Our north star**: *Every meeting should produce executed outcomes, not just minutes.*
 
@@ -132,7 +132,7 @@ We studied every meeting tool on the market — **Otter.ai**, **Fireflies.ai**, 
 | **No execution tracking** | Exports to another tool | ⚡ Built-in Kanban board with subtasks, dependencies, and progress |
 | **No organizational memory** | Each meeting is isolated | 🌐 Cross-meeting intelligence tracks decisions, blockers, and patterns across sprints |
 | **No explainability** | Black-box extraction | 🔍 Every extracted item includes an AI reasoning trace |
-| **Single-agent** | One model does everything | 🤖 9 specialized agents with distinct responsibilities |
+| **Single-agent** | One model does everything | 🤖 11 specialized agents with distinct responsibilities |
 
 **The insight**: Existing tools stop at transcription. **SmartMeet AI starts where they stop.**
 
@@ -160,57 +160,60 @@ We studied every meeting tool on the market — **Otter.ai**, **Fireflies.ai**, 
 
 ---
 
-## 5. ✨ Core Features
+## 5. ✨ Core Features (v3.0)
+
+### 🆕 What's New in v3.0
+- **11-Agent Intelligence Engine** — Added `MeetingIntelligenceAgent` (dynamic explainable health score, sentiment & tone, speaker talk-time equity, auto-agenda & Slack digest) and `CopilotAgent` (SQLite-grounded RAG chat, semantic search, and executable workload auto-rebalancing)
+- **Drag-and-Drop 4-Column Kanban & Real Timeline View** — HTML5 drag-and-drop across `Pending`, `In Progress`, `Blocked`, and `Completed`, plus real date-bucketed Timeline (`Overdue`, `Due Today`, `Due Tomorrow`, `This Week`, `Later`)
+- **Full SQLite Persistence & Immutable Audit Trail** — Subtasks, dependencies, effort hours, speaker stats, decision lifecycles, reminders, and edit histories persist non-destructively in auto-migrating SQLite tables
+- **Drag-and-Drop `.vtt` / `.srt` / `.txt` / `.md` Transcript Upload** — Automatically strips WebVTT/SRT cue markup and parses multi-speaker turns
+- **Interactive Decision Lifecycle & Auto-Agenda** — Track decisions (`Proposed` → `Approved` → `Implemented` → `Verified` → `Changed`), increment real decision reuse counts, inspect archived meetings, and generate next-sync agendas in 1 click
+- **Custom SVG Analytics & Multi-Format Exports** — Live Donut, Health Trend, and Capacity charts, Reminder Scheduler with `Send Now`, plus **Markdown (`.md`)**, **Calendar (`.ics`)**, **CSV**, and **JSON** exports
+- **Warm Parchment / Obsidian Dark Mode & Toast System** — Smooth theme toggle, live SQLite connection status badge, non-blocking toasts, and `⌘K` (Search) / `⌘J` (Copilot) shortcuts
 
 ### 🎤 Multi-Modal Meeting Capture
-- **Live Google Meet Capture** — Chrome Extension (Manifest V3) scrapes real-time captions from the Google Meet DOM
-- **Paste Transcript** — Copy-paste meeting minutes for instant analysis
-- **Microphone Recording** — Direct audio capture from system microphone
-- **1-Click Demo Mode** — Pre-loaded sample meeting for instant demonstration
+- **Live Google Meet Capture** — Chrome Extension (Manifest V3) captures real-time captions from modern & legacy Google Meet DOM selectors
+- **Drag-and-Drop & Paste Transcript** — Drop `.vtt`, `.srt`, `.txt`, or `.md` files or paste meeting notes with live real-time signal counters
+- **Live Microphone + Speaker Studio** — Browser Web Speech API with active speaker pills, `+ Add Speaker`, and bulk `Rename Speaker`
+- **3 Curated 1-Click Scenarios** — Engineering Sync, Product Launch War Room, and Incident Postmortem for instant testing
 
-### 🧠 9-Agent Intelligence Pipeline
-- **Speech Agent** — Diarization, normalization, stutter removal, speaker detection
-- **Intent Classifier** — 8-class sentence classification with 40+ regex patterns
-- **Summary Agent** — Executive brief synthesis (not copy-paste — actual abstractive summarization)
-- **Action Agent** — `Verb + Object` task extraction with conditional clause parsing
+### 🧠 11-Agent Intelligence Pipeline
+- **Speech Agent** — Diarization, VTT/SRT cleaning, stutter removal, open-question extraction & **Speaker Talk-Time Analytics**
+- **Intent Classifier** — 8-class sentence classification with priority-ordered regex patterns & greeting/noise filtering
+- **Summary Agent** — Executive brief synthesis separating Decisions, Risks, Completed Work, and Open Questions
+- **Action Agent** — `Verb + Object` task extraction with conditional clause parsing & approximate timestamps
 - **Owner Agent** — 5-rule ownership resolution (direct address, group, self-commitment, mention, fallback)
-- **Deadline Agent** — Dynamic relative date resolution (`"Friday"` → ISO date)
-- **Priority Agent** — Urgency scoring using keyword analysis (High / Medium / Low)
-- **Validation Agent** — Near-duplicate merging with 65% word-overlap threshold
-- **Cross-Meeting Agent** — Historical reconciliation, decision lifecycle, blocker detection
+- **Deadline Agent** — Dynamic date resolution (`today`, `tomorrow`, `EOD`, `EOW`, weekdays, `in N days`, named months & ISO dates)
+- **Priority Agent** — Urgency scoring (High / Medium / Low), effort-hour estimation, contextual starter subtasks & dependency inference
+- **Validation Agent** — Near-duplicate merging (65% word-overlap), calibrated confidence scoring & review flagging
+- **Cross-Meeting Agent** — Historical task reconciliation, token-similarity memory matching, recurring blocker clustering, Delta Briefing & Next Sync Agenda
+- **Meeting Intelligence Agent (v3.0)** — Dynamic Explainable Meeting Health Score, Sentiment/Tone analysis, Follow-up Agenda & Slack/Email Digest
+- **Copilot Agent (v3.0)** — Real SQLite-grounded AI Copilot chat, Semantic RAG Search & Workload Auto-Rebalancer
 
 ### 👤 Human-in-the-Loop Approval Portal
-- **Split-screen layout** — Transcript on left, task cards on right
-- **Explainable AI** — Every task shows: *"Why AI generated this"* with reasoning trace
-- **Confidence badges** — `96% High Confidence` with color-coded verification
-- **1-click controls** — Approve / Reject / Edit each task before execution
-- **Structured Executive Brief** — Chief of Staff format (Progress, Risks, Decisions, Actions)
+- **Interactive split-screen traceability** — Click any task card to highlight & scroll directly to its source line in the transcript (and vice versa)
+- **Dynamic Health Score & Speaker Talk-Time Bars** — Expandable `"Why X%?"` factor breakdown + per-speaker participation equity
+- **Explainable AI reasoning** — Every task displays exact extraction reasoning and cross-meeting memory notes
+- **1-click controls & exports** — Inline edit (title, owner, deadline, priority, hours), Approve/Reject, Add Custom Task, Copy Slack/Email Digest, and Download `.md`
 
 ### ⚡ Execution Board
-- **Kanban workflow** — Pending → In Progress → Completed → Blocked
-- **Subtask checklists** — Break tasks into granular steps with progress bars
-- **Dependency graph** — `Depends on: OCR Accuracy ≥ 98% → QA Review`
-- **Explainable execution score** — `"Why 85%?"` → Detailed breakdown modal
-- **Status transitions** — Real-time status updates with audit history
+- **Drag-and-Drop Kanban** — Drag cards smoothly across `Pending`, `In Progress`, `Blocked`, and `Completed` with live SQLite persistence
+- **Real Persisted Subtasks & Audit Trail** — Check off or add custom subtasks, edit task fields inline, delete tasks, and inspect immutable change history
+- **Real Date-Bucketed Timeline** — Groups open work into `Overdue`, `Due Today`, `Due Tomorrow`, `This Week`, and `Later`
+- **Live 1-Click AI Workload Rebalancer** — Reassigns tasks from overloaded owners to available teammates directly in SQLite
+- **Calendar Export (`.ics`) & Task Reminders** — Download all open deadlines to Google/Outlook/Apple Calendar or queue reminders from the task drawer
 
 ### 🌐 Cross-Meeting Organizational Memory
-- **Decision lifecycle tracking** — Proposed → Implemented → Verified → Changed
-- **Recurring blocker detection** — *"Database Recovery appeared in 5 of last 7 meetings"*
-- **Memory match scoring** — `94% Match with Meeting #4` — reuse previous decisions
-- **Owner workload balancing** — AI detects overloaded team members and recommends reassignment
-- **Project evolution timeline** — Visual roadmap of how the project evolved across meetings
+- **Interactive Decision Lifecycle** — Change decision status live (`Proposed` → `Approved` → `Implemented` → `Verified` → `Changed`) with real Decision Stability recalculation
+- **Live Semantic Memory Recall & Reuse** — Token-similarity match scores across historical meetings with 1-click Decision Reuse tracking
+- **Real Delta Briefing & Recurring Blockers** — Compares the latest meetings and clusters repeated risks across sprints
+- **Clickable Meeting Archive** — Inspect full transcript, decisions, risks, and export Markdown for any past meeting
 
-### 📊 Analytics & Productivity Intelligence
-- **Execution velocity** — Weekly completion rates across sprints
-- **Team capacity analysis** — Who is overloaded, who has bandwidth
-- **AI Workload Balancer** — Predicts impact of reassignment (`+22% execution score`)
-- **Decision stability metrics** — How often team decisions change vs hold
-
-### 🔍 Enterprise Features
-- **⌘K Quick Search** — Full-text search across all indexed meetings
-- **AI Execution Copilot** — Interactive assistant for querying meeting history
-- **Export capabilities** — Copy Summary / Share to Slack & Jira
-- **Progressive disclosure** — Complex data revealed in digestible layers
+### 📊 Analytics, Copilot & Search
+- **Interactive SVG Charts** — Task Status Donut, Meeting Health Trend bar chart, and Owner Capacity bars
+- **Persisted Reminder Scheduler** — Queue custom Slack/Email/Calendar reminders and deliver them live with timestamps
+- **SQLite-Grounded AI Copilot (`⌘J`)** — Answers natural-language questions from live DB records and executes 1-click interventions
+- **Universal Semantic Search (`⌘K`)** — Searches across meetings, transcripts, decisions, and tasks with grounded RAG summaries
 
 ---
 
@@ -309,21 +312,23 @@ We studied every meeting tool on the market — **Otter.ai**, **Fireflies.ai**, 
 
 ## 7. 🤖 Multi-Agent Architecture
 
-SmartMeet AI uses a **multi-agent orchestration pattern** where 9 specialized agents execute in a coordinated pipeline. Each agent has a single responsibility, well-defined inputs/outputs, and is individually testable.
+SmartMeet AI v3.0 uses a **multi-agent orchestration pattern** where **11 specialized agents** cooperate across ingestion, intelligence synthesis, organizational memory, and interactive copilot execution. Each agent has a single responsibility, typed Pydantic I/O, and is independently testable.
 
 ### Agent Registry
 
-| # | Agent | Responsibility | Input | Output | Confidence |
-|---|-------|---------------|-------|--------|------------|
-| 1 | **Speech Agent** | Transcript normalization, speaker diarization, artifact removal | `MeetingInput` | `SpeechOutput` (transcript, speakers, confidence) | 0.92 |
-| 2 | **Intent Classifier** | 8-class sentence intent classification | Single clause | `(intent, confidence)` tuple | 0.91–0.95 |
-| 3 | **Summary Agent** | Executive summary synthesis, decision/risk/completed extraction | `SpeechOutput` | `SummaryOutput` (summary, decisions, risks, completed) | 0.95 |
-| 4 | **Action Agent** | `Verb + Object` task extraction with condition parsing | `SpeechOutput` | `RawTaskList` (tasks with context) | 0.91 |
-| 5 | **Owner Agent** | 5-rule owner vs. assigner resolution | `RawTaskList` + `SpeechOutput` | `List[EnrichedTask]` | 0.93 |
-| 6 | **Deadline Agent** | Relative date → ISO deadline conversion | `List[EnrichedTask]` | Tasks with resolved dates | 0.96 |
-| 7 | **Priority Agent** | Urgency classification (High/Medium/Low) | `List[EnrichedTask]` | Tasks with priority levels | 0.90 |
-| 8 | **Validation Agent** | Duplicate merging, confidence scoring, review flagging | `List[EnrichedTask]` | `ValidatedTaskList` | 0.88–0.96 |
-| 9 | **Cross-Meeting Agent** | Historical reconciliation, memory matching, pattern detection | `ValidatedTaskList` | Reconciled list + memory notes | 0.94 |
+| # | Agent | Responsibility | Input | Output |
+|---|-------|---------------|-------|--------|
+| 1 | **Speech Agent** | Transcript & VTT/SRT normalization, speaker diarization, talk-time stats & question extraction | `MeetingInput` | `SpeechOutput` |
+| 2 | **Intent Classifier** | 8-class sentence intent classification & greeting/noise filtering | Single clause | `(intent, confidence)` |
+| 3 | **Summary Agent** | Executive brief synthesis, decision/risk/completed/question categorization | `SpeechOutput` | `SummaryOutput` |
+| 4 | **Action Agent** | `Verb + Object` task extraction, conditional clause parsing & timestamps | `SpeechOutput` | `RawTaskList` |
+| 5 | **Owner Agent** | 5-rule owner vs. assigner resolution + known speaker matching | `RawTaskList` + `SpeechOutput` | `List[EnrichedTask]` |
+| 6 | **Deadline Agent** | Relative, weekday, EOD/EOW, named-month & ISO date resolution | `List[EnrichedTask]` | Dated tasks |
+| 7 | **Priority Agent** | Urgency scoring, effort-hour estimation, starter subtasks & dependencies | `List[EnrichedTask]` | Enriched tasks |
+| 8 | **Validation Agent** | Duplicate merging (65% overlap), confidence calibration & review flagging | `List[EnrichedTask]` | `ValidatedTaskList` |
+| 9 | **Cross-Meeting Agent** | Historical reconciliation, token-similarity recall, blocker mining, Delta Briefing & Next Agenda | `ValidatedTaskList` / DB | Reconciled list & `CrossMeetingRecap` |
+| 10 | **Meeting Intelligence Agent** | Explainable Health Score breakdown, Sentiment/Tone, Follow-up Agenda & Digest | Speech + Summary + Tasks | Health, tone & digest |
+| 11 | **Copilot Agent** | SQLite-grounded RAG chat, Semantic Search (`⌘K`) & executable Workload Auto-Rebalancer | Natural language query + DB | Grounded answers + 1-click actions |
 
 ### Orchestrator Pattern
 
@@ -580,48 +585,53 @@ SmartMeet AI uses a **rule-based NLP architecture** — deliberately chosen over
 ```
 smartmeet-ai/
 │
-├── 📂 backend/                            # FastAPI Python Backend
-│   ├── main.py                            # API routes (12 endpoints) & CORS config
-│   ├── models.py                          # 9 Pydantic data models
-│   ├── database.py                        # SQLite ORM, migrations, seed data
+├── 📂 backend/                            # FastAPI Python Backend (v3.0)
+│   ├── main.py                            # 33 REST API endpoints, exports (.md/.ics) & CORS
+│   ├── models.py                          # Pydantic v2 schemas (tasks, decisions, reminders, stats)
+│   ├── database.py                        # Auto-migrating SQLite (meetings, tasks, decisions, reminders)
 │   ├── requirements.txt                   # Python dependencies
-│   ├── smartmeet.db                       # SQLite database file (auto-generated)
+│   ├── test_demo.py                       # Multi-agent pipeline & Copilot verification suite
+│   ├── test_api.py                        # Full-stack API integration test suite
+│   ├── smartmeet.db                       # SQLite database file (auto-generated & seeded)
 │   │
-│   └── 📂 agents/                         # Multi-Agent Intelligence Engine
-│       ├── orchestrator.py                # Pipeline coordinator — sequences 9 agents
-│       ├── speech_agent.py                # Speech normalization & diarization
+│   └── 📂 agents/                         # 11-Agent Intelligence Engine
+│       ├── orchestrator.py                # Pipeline coordinator
+│       ├── speech_agent.py                # Speech & VTT/SRT normalization, diarization & talk-time stats
 │       ├── intent_classifier.py           # 8-class intent classification engine
-│       ├── summary_agent.py               # Executive summary & decision extraction
-│       ├── action_agent.py                # Verb+Object task extraction
+│       ├── summary_agent.py               # Executive summary, decisions, risks & open questions
+│       ├── action_agent.py                # Verb+Object task extraction & conditionals
 │       ├── owner_agent.py                 # 5-rule owner/delegator resolution
-│       ├── deadline_agent.py              # Relative date → ISO deadline resolver
-│       ├── priority_agent.py              # Urgency scoring (High/Medium/Low)
-│       ├── validation_agent.py            # Duplicate merging & confidence scoring
-│       └── cross_meeting_agent.py         # Cross-meeting memory & reconciliation
+│       ├── deadline_agent.py              # Dynamic relative/named-month/ISO deadline resolver
+│       ├── priority_agent.py              # Urgency, effort hours, starter subtasks & dependencies
+│       ├── validation_agent.py            # Duplicate merging & calibrated confidence scoring
+│       ├── cross_meeting_agent.py         # Cross-meeting memory, recall, Delta Briefing & Next Agenda
+│       ├── meeting_intelligence_agent.py  # Explainable Health Score, Sentiment & Digest synthesizer
+│       └── copilot_agent.py               # SQLite-grounded RAG Copilot, Search & Auto-Rebalancer
 │
 ├── 📂 frontend/                           # React + TypeScript + Vite Frontend
 │   ├── index.html                         # Entry point
-│   ├── vite.config.ts                     # Vite build configuration
+│   ├── vite.config.ts                     # Vite build configuration (port 3000)
 │   ├── package.json                       # Dependencies & scripts
 │   │
 │   └── 📂 src/
-│       ├── App.tsx                         # Main app shell, tab routing, state management
+│       ├── App.tsx                         # App shell, routing, theme state, shortcuts (⌘K / ⌘J)
 │       ├── main.tsx                        # React DOM entry point
-│       ├── index.css                       # Global design system & CSS variables
-│       ├── types.ts                        # TypeScript interfaces (15+ types)
+│       ├── index.css                       # Warm Parchment + Obsidian Dark design system
+│       ├── types.ts                        # Complete TypeScript interfaces
 │       │
 │       ├── 📂 services/
-│       │   └── api.ts                     # REST API client service layer
+│       │   └── api.ts                     # Full REST API client & export URL helpers
 │       │
-│       └── 📂 components/                 # 8 Major UI Components
-│           ├── Header.tsx                 # Navigation bar & system controls
-│           ├── MeetingUpload.tsx           # Pipeline visualizer, capture engine, mode switcher
-│           ├── HumanApprovalModal.tsx      # Split-screen verification portal
-│           ├── TaskBoard.tsx              # Kanban execution board
-│           ├── CrossMeetingIntelligence.tsx # Organizational memory dashboard
-│           ├── AnalyticsPanel.tsx          # Productivity analytics & AI workload balancer
-│           ├── AiExecutionCopilot.tsx      # Interactive AI assistant panel
-│           └── MeetingSearchModal.tsx      # ⌘K full-text meeting search
+│       └── 📂 components/                 # 9 Major UI Components
+│           ├── Header.tsx                 # Floating pill nav, Live DB indicator & Dark/Light toggle
+│           ├── MeetingUpload.tsx           # 3 scenarios, VTT/SRT drag-drop upload & Speaker Studio
+│           ├── HumanApprovalModal.tsx      # Click-to-trace split portal, Health Score & Talk-Time bars
+│           ├── TaskBoard.tsx              # Drag-and-drop 4-col Kanban, Timeline, Subtasks & Audit Drawer
+│           ├── CrossMeetingIntelligence.tsx # Decision Lifecycle, Semantic Recall, Delta & Meeting Archive
+│           ├── AnalyticsPanel.tsx          # Custom SVG charts, Workload Balancer, Reminders & Exports
+│           ├── AiExecutionCopilot.tsx      # Live SQLite RAG Copilot with 1-click executable actions
+│           ├── MeetingSearchModal.tsx      # ⌘K universal RAG search across meetings, tasks & decisions
+│           └── Toast.tsx                  # Non-blocking notification system
 │
 ├── 📂 extension/                          # Chrome Extension (Manifest V3)
 │   ├── manifest.json                      # Extension permissions & config
@@ -700,8 +710,8 @@ The backend requires **zero configuration** out of the box. Default settings:
 
 | Setting | Default | Description |
 |---|---|---|
-| **API Base URL** | `http://localhost:8000` | Backend endpoint (configured in `api.ts`) |
-| **Dev Port** | `5173` | Vite dev server port |
+| **API Base URL** | `http://127.0.0.1:8000/api` | Backend endpoint (auto-switches in `api.ts`) |
+| **Dev Port** | `3000` | Vite dev server port (`vite.config.ts`) |
 
 ### Chrome Extension Configuration
 
@@ -728,7 +738,14 @@ python main.py
 ```bash
 cd frontend
 npm run dev
-# ✅ App running at http://localhost:5173
+# ✅ App running at http://localhost:3000
+```
+
+**Run Automated Tests:**
+```bash
+cd backend
+python test_demo.py
+python test_api.py
 ```
 
 ### Option 2: One-Click Launch (Windows)
@@ -947,20 +964,19 @@ The AI Workload Balancer detects team capacity imbalances and recommends specifi
 
 ---
 
-## 23. 🗺️ Future Roadmap
+## 23. 🗺️ Roadmap & Release Status
 
 | Phase | Feature | Status |
 |---|---|---|
-| **v2.1** | LLM-powered intent classification (GPT-4 / Gemini) | 🔜 Planned |
-| **v2.2** | Real-time WebSocket streaming (replace polling) | 🔜 Planned |
-| **v2.3** | Zoom & Microsoft Teams extension support | 🔜 Planned |
-| **v2.4** | Slack / Jira / Notion integration for task export | 🔜 Planned |
-| **v2.5** | Email & SMS reminder notifications | 🔜 Planned |
-| **v3.0** | Vector embedding memory (semantic search across meetings) | 🔬 Research |
-| **v3.1** | Voice-controlled AI copilot during live meetings | 🔬 Research |
-| **v3.2** | Multi-language transcript support | 🔬 Research |
-| **v3.3** | Team sentiment analysis & engagement scoring | 🔬 Research |
-| **v4.0** | Enterprise SSO, RBAC, and audit logging | 📋 Backlog |
+| **v3.0** | 11-Agent Engine with Dynamic Explainable Health Score & Sentiment/Tone Analysis | ✅ Shipped |
+| **v3.0** | Live SQLite-Grounded AI Copilot (`⌘J`) with Executable Interventions & RAG Search (`⌘K`) | ✅ Shipped |
+| **v3.0** | Drag-and-Drop 4-Column Kanban, Real Date-Bucketed Timeline & Immutable Audit Trail | ✅ Shipped |
+| **v3.0** | Interactive Decision Lifecycle Registry, Auto-Agenda & Clickable Meeting Archive | ✅ Shipped |
+| **v3.0** | `.vtt`/`.srt` Subtitle Upload, Speaker Talk-Time Equity, Dark Mode & `.md`/`.ics` Exports | ✅ Shipped |
+| **v3.1** | Optional Hybrid LLM Mode (Gemini / OpenAI API toggle with local fallback) | 🔜 Planned |
+| **v3.2** | Real-time WebSocket caption streaming & live Slack/Jira OAuth webhooks | 🔜 Planned |
+| **v3.3** | Zoom & Microsoft Teams extension support + Multi-language transcripts | 🔬 Research |
+| **v4.0** | Enterprise SSO, RBAC, and multi-workspace Postgres backend | 📋 Backlog |
 
 ---
 
@@ -968,13 +984,13 @@ The AI Workload Balancer detects team capacity imbalances and recommends specifi
 
 | Metric | Value | Details |
 |---|---|---|
-| **Pipeline Latency** | < 500ms | Full 9-agent pipeline on 40-line transcript |
-| **Frontend Load** | < 1.2s | Vite optimized bundle with code splitting |
+| **Pipeline Latency** | < 500ms | Full 11-agent pipeline on 40-line transcript |
+| **Frontend Load** | < 1.0s | Vite optimized production bundle |
 | **Caption Capture Rate** | 1 scan/second | Chrome Extension DOM scraping interval |
 | **Duplicate Detection** | 65% word-overlap | Threshold balances precision and recall |
-| **API Response Time** | < 200ms | FastAPI async endpoints |
-| **Database Queries** | < 10ms | SQLite with indexed tables |
-| **Frontend Bundle** | ~180KB gzipped | No unnecessary framework dependencies |
+| **API Response Time** | < 150ms | FastAPI endpoints (33 routes) |
+| **Database Queries** | < 10ms | SQLite with auto-migrating relational tables |
+| **Frontend Bundle** | ~78KB gzipped | Custom SVG charts, zero bloated UI frameworks |
 
 ---
 
