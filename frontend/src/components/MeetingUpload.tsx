@@ -1,17 +1,17 @@
-import React, { useState, useRef, useEffect } from 'react';
-import { runOrchestration } from '../services/api';
+import React, { useState, useRef, useEffect, useMemo } from 'react';
+import { runOrchestration, uploadMeeting, fetchLiveCaptions } from '../services/api';
 import { MeetingResponse } from '../types';
 
 interface MeetingUploadProps {
   onPipelineComplete: (res: MeetingResponse) => void;
+  onJumpToApproval: () => void;
+  onNotify: (type: 'success' | 'info' | 'warning' | 'error', title: string, detail?: string) => void;
 }
 
-// Export speaker parser helper for double tags & speech extraction
-export function parseLineSpeakerAndText(rawLine: string, fallbackSpeaker: string = 'Rahul') {
+export function parseLineSpeakerAndText(rawLine: string, fallbackSpeaker = 'Rahul') {
   let text = rawLine.trim();
   let speaker: string | null = null;
 
-  // 1. Iteratively unnest double/nested speaker tags (e.g. "Rahul: BHUVAN: hello" or "Rahul: Bhuvan talks: hello")
   let safetyCount = 0;
   while (safetyCount < 4) {
     safetyCount++;
@@ -19,8 +19,6 @@ export function parseLineSpeakerAndText(rawLine: string, fallbackSpeaker: string
     if (colonIdx > 0 && colonIdx <= 30) {
       const cand = text.substring(0, colonIdx).trim();
       const rest = text.substring(colonIdx + 1).trim();
-
-      // Check if rest ALSO has a speaker tag
       const innerColonIdx = rest.indexOf(':');
       const innerTalks = rest.match(/^([A-Za-z0-9_\s]{1,30})\s+(?:talks|says|speaking):\s*(.*)$/i);
 
@@ -38,7 +36,6 @@ export function parseLineSpeakerAndText(rawLine: string, fallbackSpeaker: string
       }
     }
 
-    // Check for "Name talks: ..." match
     const talksMatch = text.match(/^([A-Za-z0-9_\s]{1,30})\s+(?:talks|says|speaking):\s*(.*)$/i);
     if (talksMatch) {
       speaker = talksMatch[1].trim();
@@ -46,48 +43,96 @@ export function parseLineSpeakerAndText(rawLine: string, fallbackSpeaker: string
       break;
     }
 
-    // Check for "[Name]: ..." match
     const bracketMatch = text.match(/^\[([A-Za-z0-9_\s]{1,30})\]:\s*(.*)$/i);
     if (bracketMatch) {
       speaker = bracketMatch[1].trim();
       text = bracketMatch[2].trim();
       break;
     }
-
     break;
   }
 
-  // 2. Self-introduction fallback detection: e.g. "my name is Tanushree"
   const introMatch = text.match(/\bmy name is ([A-Z][a-z]+)\b/i);
   if (introMatch && (!speaker || speaker.toLowerCase() === 'rahul' || speaker.toLowerCase() === 'participant')) {
-    const detectedName = introMatch[1].charAt(0).toUpperCase() + introMatch[1].slice(1).toLowerCase();
-    speaker = detectedName;
+    speaker = introMatch[1].charAt(0).toUpperCase() + introMatch[1].slice(1).toLowerCase();
   }
 
-  if (!speaker) {
-    speaker = fallbackSpeaker || 'Rahul';
-  }
-
+  if (!speaker) speaker = fallbackSpeaker || 'Rahul';
   return { speaker, text };
 }
 
-export const MeetingUpload: React.FC<MeetingUploadProps> = ({ onPipelineComplete }) => {
-  const [mode, setMode] = useState<'upload' | 'mic' | 'tab' | 'demo'>('tab');
+const DEMO_SCENARIOS = [
+  {
+    id: 'sprint12',
+    badge: 'Engineering Sync',
+    title: 'Sprint 12 Intelligence & Release Sync',
+    desc: 'OCR scaling, diarization accuracy, prompt improvements & failover check',
+    lines: [
+      "Alex: Good morning everyone. Let's review our Sprint 12 progress before the enterprise demo.",
+      "Rahul: The OCR pipeline for receipt processing improved from 88% to 96.5% accuracy.",
+      "Priya: Dashboard redesign is complete and page load latency dropped by 34%.",
+      "Kevin: The OCR worker queue has a CPU bottleneck under concurrent upload spikes.",
+      "Alex: We decided to freeze new features until security audit and disaster recovery failover pass.",
+      "Alex: Kevin, please improve the prompt templates and Redis retry logic by Friday.",
+      "Alex: Priya, please verify page load times and disaster recovery failover by tomorrow.",
+      "Rahul: I will prepare the executive demo comparison report by Thursday if embedding evaluation is positive.",
+      "Priya: Can we confirm Redis cluster staging credentials with DevOps before Tuesday?",
+    ],
+  },
+  {
+    id: 'launch',
+    badge: 'Product War Room',
+    title: 'Q3 Self-Serve Launch & Pricing Readiness',
+    desc: 'Onboarding funnel, billing webhook risks, docs & launch marketing',
+    lines: [
+      "Maya: Welcome team. Let's align on our Q3 self-serve launch checklist.",
+      "Devon: Stripe billing integration and usage metering are complete in staging.",
+      "Elena: One concern is webhook timeout latency during simultaneous enterprise signups.",
+      "Maya: We decided to ship with a 14-day guided trial and prioritize onboarding conversion.",
+      "Maya: Devon, please implement webhook idempotency keys and retry alerts by Wednesday.",
+      "Elena: I will design the interactive onboarding checklist and empty-state flows by Thursday.",
+      "Sam: I'll publish the API quickstart docs and migration guide by Friday.",
+      "Devon: Should we enable real-time Slack signup alerts for the customer success channel?",
+    ],
+  },
+  {
+    id: 'postmortem',
+    badge: 'Incident Review',
+    title: 'SEV-2 Checkout Latency Postmortem',
+    desc: 'Root cause analysis, connection pool exhaustion & automated failover',
+    lines: [
+      "Liam: Thanks everyone for joining the SEV-2 checkout latency postmortem.",
+      "Nadia: Primary traffic failover completed cleanly within 4 minutes and error rates dropped to zero.",
+      "Omar: The root cause was a database connection pool exhaustion bug causing checkout timeouts.",
+      "Liam: We unanimously agreed to add automated circuit breakers and database failover drills every sprint.",
+      "Liam: Omar, please configure PgBouncer connection pooling and alert thresholds by tomorrow.",
+      "Nadia: I will build synthetic checkout latency probes across US and EU regions by Wednesday.",
+      "Liam: Can we run a full game-day failover simulation next Tuesday?",
+    ],
+  },
+];
+
+export const MeetingUpload: React.FC<MeetingUploadProps> = ({
+  onPipelineComplete,
+  onJumpToApproval,
+  onNotify,
+}) => {
+  const [mode, setMode] = useState<'tab' | 'mic' | 'upload' | 'demo'>('demo');
   const [isRecording, setIsRecording] = useState(false);
   const [transcript, setTranscript] = useState('');
   const [title, setTitle] = useState('');
+  const [uploadedFile, setUploadedFile] = useState<File | null>(null);
+  const [isDragOver, setIsDragOver] = useState(false);
   const [loading, setLoading] = useState(false);
   const [currentAgent, setCurrentAgent] = useState<string | null>(null);
-
-  // Animated Pipeline & Toast States
   const [activeStepIndex, setActiveStepIndex] = useState<number>(0);
-  const [showMemoryRecall, setShowMemoryRecall] = useState<boolean>(false);
-  const [isCompleted, setIsCompleted] = useState<boolean>(false);
-  const [showToast, setShowToast] = useState<boolean>(false);
+  const [lastResult, setLastResult] = useState<MeetingResponse | null>(null);
 
-  // Speaker Tag Management
-  const [currentSpeaker, setCurrentSpeaker] = useState('Rahul');
-  const [customSpeakers, setCustomSpeakers] = useState<string[]>(['Rahul', 'BHUVAN', 'Tanushree', 'Priya', 'Alex', 'Dhanush']);
+  // Speaker Studio State
+  const [currentSpeaker, setCurrentSpeaker] = useState('Alex');
+  const [customSpeakers, setCustomSpeakers] = useState<string[]>([
+    'Alex', 'Rahul', 'Priya', 'Kevin', 'BHUVAN', 'Tanushree',
+  ]);
   const [newSpeakerInput, setNewSpeakerInput] = useState('');
   const [renameFrom, setRenameFrom] = useState('');
   const [renameTo, setRenameTo] = useState('');
@@ -98,31 +143,23 @@ export const MeetingUpload: React.FC<MeetingUploadProps> = ({ onPipelineComplete
 
   const recognitionRef = useRef<any>(null);
   const liveBoxRef = useRef<HTMLDivElement>(null);
+  const fileInputRef = useRef<HTMLInputElement>(null);
   const mediaStreamRef = useRef<MediaStream | null>(null);
   const currentSpeakerRef = useRef(currentSpeaker);
   const customSpeakersRef = useRef(customSpeakers);
   const isRecordingRef = useRef(isRecording);
 
-  useEffect(() => {
-    currentSpeakerRef.current = currentSpeaker;
-  }, [currentSpeaker]);
+  useEffect(() => { currentSpeakerRef.current = currentSpeaker; }, [currentSpeaker]);
+  useEffect(() => { customSpeakersRef.current = customSpeakers; }, [customSpeakers]);
+  useEffect(() => { isRecordingRef.current = isRecording; }, [isRecording]);
 
-  useEffect(() => {
-    customSpeakersRef.current = customSpeakers;
-  }, [customSpeakers]);
-
-  useEffect(() => {
-    isRecordingRef.current = isRecording;
-  }, [isRecording]);
-
-  // Auto-scroll transcript container
   useEffect(() => {
     if (liveBoxRef.current) {
       liveBoxRef.current.scrollTop = liveBoxRef.current.scrollHeight;
     }
   }, [spokenLines, micLiveText]);
 
-  // Web Speech API Initialization for Mic / Tab Capture
+  // Web Speech API Initialization
   useEffect(() => {
     const SpeechRecognition = (window as any).SpeechRecognition || (window as any).webkitSpeechRecognition;
     if (!SpeechRecognition) return;
@@ -137,25 +174,19 @@ export const MeetingUpload: React.FC<MeetingUploadProps> = ({ onPipelineComplete
       for (let i = event.resultIndex; i < event.results.length; ++i) {
         const rawText = event.results[i][0].transcript;
         if (event.results[i].isFinal) {
-          const fallbackSpk = currentSpeakerRef.current;
           if (rawText.trim().length > 0) {
-            const { speaker, text } = parseLineSpeakerAndText(rawText, fallbackSpk);
-            
-            // Auto add detected speaker to speaker badges
+            const { speaker, text } = parseLineSpeakerAndText(rawText, currentSpeakerRef.current);
             if (speaker && !customSpeakersRef.current.includes(speaker)) {
-              setCustomSpeakers(prev => prev.includes(speaker) ? prev : [...prev, speaker]);
+              setCustomSpeakers((prev) => (prev.includes(speaker) ? prev : [...prev, speaker]));
             }
-            
-            setSpokenLines(prev => [...prev, `${speaker}: ${text}`]);
+            setSpokenLines((prev) => [...prev, `${speaker}: ${text}`]);
           }
           setMicLiveText('');
         } else {
           interim += rawText;
         }
       }
-      if (interim.trim()) {
-        setMicLiveText(interim.trim());
-      }
+      if (interim.trim()) setMicLiveText(interim.trim());
     };
 
     recog.onerror = (e: any) => {
@@ -165,121 +196,115 @@ export const MeetingUpload: React.FC<MeetingUploadProps> = ({ onPipelineComplete
     };
 
     recog.onend = () => {
-      // Auto restart if user is still capturing so no speech is ever dropped!
       if (isRecordingRef.current) {
-        try {
-          recog.start();
-        } catch (e) {
-          // ignore already started error
-        }
+        try { recog.start(); } catch {}
       }
     };
 
     recognitionRef.current = recog;
+    return () => {
+      try { recog.stop(); } catch {}
+    };
   }, []);
 
-  // Poll backend /api/live-captions if active (for Google Meet Chrome Extension sync)
+  // Poll backend /api/live-captions when in tab capture mode or actively recording
   useEffect(() => {
-    let intervalId: any = null;
-    if (isRecording || mode === 'tab' || mode === 'mic') {
-      intervalId = setInterval(async () => {
-        try {
-          const res = await fetch('http://127.0.0.1:8000/api/live-captions');
-          if (res.ok) {
-            const data = await res.json();
-            if (data.new_lines && data.new_lines.length > 0) {
-              const newLinesToAdd: string[] = [];
-              const newSpeakersFound = new Set<string>();
-
-              data.new_lines.forEach((rawLine: string) => {
-                const { speaker, text } = parseLineSpeakerAndText(rawLine, currentSpeakerRef.current);
-                if (text.trim()) {
-                  newLinesToAdd.push(`${speaker}: ${text}`);
-                  if (speaker) newSpeakersFound.add(speaker);
-                }
-              });
-
-              if (newLinesToAdd.length > 0) {
-                setSpokenLines(prev => [...prev, ...newLinesToAdd]);
-              }
-              if (newSpeakersFound.size > 0) {
-                setCustomSpeakers(prev => {
-                  const merged = new Set([...prev, ...Array.from(newSpeakersFound)]);
-                  return Array.from(merged);
-                });
-              }
+    if (!isRecording && mode !== 'tab') return;
+    const intervalId = setInterval(async () => {
+      try {
+        const data = await fetchLiveCaptions();
+        if (data.new_lines && data.new_lines.length > 0) {
+          const newLinesToAdd: string[] = [];
+          const foundSpeakers = new Set<string>();
+          data.new_lines.forEach((rawLine: string) => {
+            const { speaker, text } = parseLineSpeakerAndText(rawLine, currentSpeakerRef.current);
+            if (text.trim()) {
+              newLinesToAdd.push(`${speaker}: ${text}`);
+              if (speaker) foundSpeakers.add(speaker);
             }
+          });
+          if (newLinesToAdd.length > 0) {
+            setSpokenLines((prev) => [...prev, ...newLinesToAdd]);
           }
-        } catch (e) {
-          // ignore background fetch error
+          if (foundSpeakers.size > 0) {
+            setCustomSpeakers((prev) => Array.from(new Set([...prev, ...Array.from(foundSpeakers)])));
+          }
         }
-      }, 1500);
-    }
-    return () => {
-      if (intervalId) clearInterval(intervalId);
-    };
+      } catch {
+        // Silent background polling
+      }
+    }, 1500);
+    return () => clearInterval(intervalId);
   }, [isRecording, mode]);
+
+  // Real-time live transcript signal estimation (no fake static counts!)
+  const liveSignals = useMemo(() => {
+    const activeText = mode === 'upload' ? transcript : spokenLines.join('\n');
+    const lines = activeText.split('\n').map((l) => l.trim()).filter(Boolean);
+    const speakers = new Set<string>();
+    let decisions = 0;
+    let actions = 0;
+    let risks = 0;
+    let questions = 0;
+
+    lines.forEach((line) => {
+      const { speaker, text } = parseLineSpeakerAndText(line, 'Participant');
+      if (speaker) speakers.add(speaker);
+      const low = text.toLowerCase();
+      if (text.includes('?')) questions++;
+      if (/\b(decided|agreed|freeze|prioritiz|prioritis|adopt)\b/.test(low)) decisions++;
+      if (/\b(bottleneck|blocker|blocking|risk|concern|delay|timeout|bug|failover|outage)\b/.test(low)) risks++;
+      if (/\b(will |i'll |please |finish|improve|prepare|verify|configure|deploy|build|implement|publish)\b/.test(low)) actions++;
+    });
+
+    return { lineCount: lines.length, speakerCount: speakers.size, decisions, actions, risks, questions };
+  }, [mode, transcript, spokenLines]);
 
   const handleStartCapture = async () => {
     if (isRecording) {
-      // STOP RECORDING
-      if (recognitionRef.current) {
-        try { recognitionRef.current.stop(); } catch (e) {}
-      }
+      try { recognitionRef.current?.stop(); } catch {}
       if (mediaStreamRef.current) {
-        mediaStreamRef.current.getTracks().forEach(track => track.stop());
+        mediaStreamRef.current.getTracks().forEach((track) => track.stop());
         mediaStreamRef.current = null;
       }
       setIsRecording(false);
+      onNotify('info', 'Capture Stopped', `Recorded ${spokenLines.length} transcript line(s). Ready to analyze.`);
       return;
     }
 
-    // START RECORDING
     if (mode === 'tab') {
       try {
         const stream = await navigator.mediaDevices.getDisplayMedia({
           video: true,
-          audio: {
-            echoCancellation: false,
-            noiseSuppression: false,
-            autoGainControl: false,
-          } as any,
+          audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false } as any,
         });
-
         mediaStreamRef.current = stream;
         const audioTrack = stream.getAudioTracks()[0];
-        
         if (!audioTrack) {
-          alert('⚠️ No tab audio track found! When selecting the Google Meet tab in Chrome, please make sure the "Also share tab audio" checkbox at the bottom left is CHECKED!');
-          stream.getTracks().forEach(t => t.stop());
+          onNotify('warning', 'No Tab Audio Track', 'Check "Also share tab audio" when choosing your Google Meet tab.');
+          stream.getTracks().forEach((t) => t.stop());
           return;
         }
-
-        stream.getVideoTracks().forEach(track => track.stop());
-
+        stream.getVideoTracks().forEach((track) => track.stop());
         audioTrack.onended = () => {
-          if (recognitionRef.current) {
-            try { recognitionRef.current.stop(); } catch (e) {}
-          }
+          try { recognitionRef.current?.stop(); } catch {}
           setIsRecording(false);
         };
-
-        if (recognitionRef.current) {
-          try { recognitionRef.current.start(); } catch (e) {}
-        }
+        try { recognitionRef.current?.start(); } catch {}
         setIsRecording(true);
-
+        onNotify('success', 'Live Tab Capture Active', 'Listening to Google Meet audio + Extension caption stream.');
       } catch (err: any) {
         if (err.name !== 'NotAllowedError') {
-          alert('Tab capture permission failed: ' + err.message);
+          onNotify('error', 'Tab Capture Error', err.message);
         }
       }
     } else if (mode === 'mic') {
       if (recognitionRef.current) {
-        try { recognitionRef.current.start(); } catch (e) {}
+        try { recognitionRef.current.start(); } catch {}
         setIsRecording(true);
+        onNotify('success', 'Microphone Capture Active', `Speaking as ${currentSpeaker}. Switch speaker pills anytime.`);
       } else {
-        alert('Browser Speech Recognition is not supported in this browser. Please use Google Chrome.');
+        onNotify('warning', 'Speech API Unavailable', 'Use Chrome/Edge for live microphone capture or paste a transcript.');
       }
     }
   };
@@ -288,346 +313,240 @@ export const MeetingUpload: React.FC<MeetingUploadProps> = ({ onPipelineComplete
     const trimmed = newSpeakerInput.trim();
     if (!trimmed) return;
     if (!customSpeakers.includes(trimmed)) {
-      setCustomSpeakers(prev => [...prev, trimmed]);
+      setCustomSpeakers((prev) => [...prev, trimmed]);
     }
     setCurrentSpeaker(trimmed);
     setNewSpeakerInput('');
+    onNotify('info', `Active Speaker: ${trimmed}`);
   };
 
   const handleRenameSpeaker = () => {
     if (!renameFrom || !renameTo.trim()) return;
     const target = renameTo.trim();
-
-    setSpokenLines(prev => prev.map(line => {
-      const { speaker, text } = parseLineSpeakerAndText(line, currentSpeaker);
-      if (speaker === renameFrom) {
-        return `${target}: ${text}`;
-      }
-      return line;
-    }));
-
-    setCustomSpeakers(prev => prev.map(s => s === renameFrom ? target : s));
+    setSpokenLines((prev) =>
+      prev.map((line) => {
+        const { speaker, text } = parseLineSpeakerAndText(line, currentSpeaker);
+        return speaker === renameFrom ? `${target}: ${text}` : line;
+      })
+    );
+    setCustomSpeakers((prev) => Array.from(new Set(prev.map((s) => (s === renameFrom ? target : s)))));
     if (currentSpeaker === renameFrom) setCurrentSpeaker(target);
-
+    onNotify('success', 'Speaker Renamed', `Replaced '${renameFrom}' with '${target}' across transcript.`);
     setRenameFrom('');
     setRenameTo('');
   };
 
-  const handleAutoExtractSpeakers = () => {
-    const newSpeakersSet = new Set(customSpeakers);
-    const updatedLines = spokenLines.map(line => {
-      const { speaker, text } = parseLineSpeakerAndText(line, currentSpeaker);
-      if (speaker) newSpeakersSet.add(speaker);
-      return `${speaker}: ${text}`;
-    });
-    setSpokenLines(updatedLines);
-    setCustomSpeakers(Array.from(newSpeakersSet));
+  const handleFileSelected = async (file: File) => {
+    setUploadedFile(file);
+    if (!title) {
+      setTitle(file.name.replace(/\.[^.]+$/, '').replace(/[_-]+/g, ' '));
+    }
+    try {
+      const text = await file.text();
+      if (text.trim().length > 0) {
+        setTranscript(text);
+        onNotify('success', `Loaded ${file.name}`, `${text.split('\n').filter(Boolean).length} lines ready for 10-stage AI analysis.`);
+      }
+    } catch {
+      onNotify('info', `Attached ${file.name}`, 'Will send directly to backend file processor.');
+    }
   };
 
-  const loadDemoPreset = async () => {
-    const demoUtterances = [
-      "Alex: Welcome team. Let's review our progress for Sprint 12.",
-      "Rahul: The OCR pipeline for receipt processing is performing much better.",
-      "Rahul: Dashboard performance should remain our highest priorities.",
-      "Priya: Dashboard redesign completed and YOLOv11 model trained with 95% accuracy.",
-      "BHUVAN: I am testing the speaker diarization and real-time caption pipeline.",
-      "Tanushree: Verification of asynchronous processing completed today.",
-      "Alex: Kevin, please improve the prompt templates by Friday.",
-      "Priya: Measure page load times and verify disaster recovery before Tuesday.",
-      "Rahul: I'll prepare the comparison report if embedding evaluation is positive."
-    ];
-    setSpokenLines(demoUtterances);
-    setTitle("Sprint 12 Intelligence Sync");
-    setCustomSpeakers(['Alex', 'Rahul', 'Priya', 'BHUVAN', 'Tanushree', 'Kevin', 'Dhanush']);
-    setIsCompleted(false);
-
-    // Auto-trigger pipeline for instant 1-click execution
-    setTimeout(() => {
-      executePipeline(demoUtterances.join('\n'), "Sprint 12 Intelligence Sync");
-    }, 100);
+  const runDemoScenario = async (scenario: typeof DEMO_SCENARIOS[0]) => {
+    setMode('demo');
+    setTitle(scenario.title);
+    setSpokenLines(scenario.lines);
+    const spks = Array.from(new Set(scenario.lines.map((l) => parseLineSpeakerAndText(l).speaker)));
+    setCustomSpeakers((prev) => Array.from(new Set([...spks, ...prev])));
+    setLastResult(null);
+    await executePipeline(scenario.lines.join('\n'), scenario.title, 'demo');
   };
 
   const handleProcessMeeting = async (e: React.FormEvent) => {
     e.preventDefault();
-    const normalizedSpokenLines = spokenLines.map(l => {
-      const { speaker, text } = parseLineSpeakerAndText(l, currentSpeaker);
-      return `${speaker}: ${text}`;
-    });
-
-    const finalTranscript = (mode === 'tab' || mode === 'mic' || mode === 'demo')
-      ? normalizedSpokenLines.join('\n')
-      : transcript;
-
-    if (!finalTranscript || finalTranscript.trim().length < 5) {
-      alert('No transcript captured yet! Record audio or click "Run Sample Meeting" first.');
+    if (mode === 'upload' && uploadedFile && !transcript.trim()) {
+      await executePipeline('', title || uploadedFile.name, 'upload', uploadedFile);
       return;
     }
 
-    await executePipeline(finalTranscript, title || 'Live Meeting Sync');
+    const finalTranscript =
+      mode === 'upload'
+        ? transcript
+        : spokenLines
+            .map((l) => {
+              const { speaker, text } = parseLineSpeakerAndText(l, currentSpeaker);
+              return `${speaker}: ${text}`;
+            })
+            .join('\n');
+
+    if (!finalTranscript || finalTranscript.trim().length < 5) {
+      onNotify('warning', 'Empty Transcript', 'Record speech, upload a .txt/.vtt/.srt file, or run a 1-click demo scenario first.');
+      return;
+    }
+
+    await executePipeline(finalTranscript, title || 'Live Meeting Sync', mode, uploadedFile || undefined);
   };
 
-  const executePipeline = async (finalTranscript: string, meetingTitle: string) => {
+  const executePipeline = async (
+    finalTranscript: string,
+    meetingTitle: string,
+    runMode: string,
+    file?: File
+  ) => {
     setLoading(true);
-    setIsCompleted(false);
-    setActiveStepIndex(1);
+    setLastResult(null);
 
-    // Animated Step-by-Step AI Progression (Stripe / Vercel style node lighting)
-    setActiveStepIndex(1);
-    setCurrentAgent("Diarizing multi-speaker speech stream & normalizing tags...");
-    await new Promise(r => setTimeout(r, 450));
+    const stages = [
+      'Stage 1/7: Speech diarization, VTT/SRT parsing & speaker talk-time analytics...',
+      'Stage 2/7: 8-class Intent Classifier separating actions, decisions, risks & noise...',
+      'Stage 3/7: Extracting Verb+Object action items, conditional triggers & subtasks...',
+      'Stage 4/7: Resolving owners, ISO deadlines, effort hours & priority levels...',
+      'Stage 5/7: Calibrating confidence scores & merging near-duplicates...',
+      'Stage 6/7: Cross-meeting semantic memory matching & historical reconciliation...',
+      'Stage 7/7: Computing explainable Meeting Health Score, Sentiment & Follow-up Agenda...',
+    ];
 
-    setActiveStepIndex(2);
-    setCurrentAgent("Extracting intent, action items & owner delegations...");
-    await new Promise(r => setTimeout(r, 450));
+    // Animate pipeline smoothly while invoking backend in parallel
+    const apiPromise =
+      runMode === 'upload' && file
+        ? uploadMeeting(meetingTitle, finalTranscript || undefined, file)
+        : runOrchestration(meetingTitle, finalTranscript, runMode);
 
-    setActiveStepIndex(3);
-    setCurrentAgent("Evaluating AI confidence safeguards (<90% threshold check)...");
-    await new Promise(r => setTimeout(r, 450));
-
-    setActiveStepIndex(4);
-    setCurrentAgent("Persisting structured tasks into SQLite database...");
-    await new Promise(r => setTimeout(r, 450));
-
-    setActiveStepIndex(5);
-    setCurrentAgent("Searching cross-meeting organizational memory graph...");
-    await new Promise(r => setTimeout(r, 450));
-
-    setActiveStepIndex(6);
-    setCurrentAgent("Ranking action items by urgency & owner capacity...");
-    await new Promise(r => setTimeout(r, 450));
-
-    setActiveStepIndex(7);
-    setCurrentAgent("Generating Executive Brief & Health Analytics...");
-    await new Promise(r => setTimeout(r, 400));
+    for (let i = 0; i < stages.length; i++) {
+      setActiveStepIndex(i + 1);
+      setCurrentAgent(stages[i]);
+      await new Promise((r) => setTimeout(r, 220));
+    }
 
     try {
-      const res = await runOrchestration(title || 'Live Meeting Capture', finalTranscript);
-      setShowMemoryRecall(true);
-      setShowToast(true);
-      setIsCompleted(true);
+      const res = await apiPromise;
+      setLastResult(res);
+      onNotify(
+        'success',
+        'Meeting Intelligence Ready',
+        `Extracted ${res.pipeline_result.tasks.length} tasks, ${res.pipeline_result.decisions.length} decisions & Health Score ${res.pipeline_result.health_score ?? 85}%.`
+      );
       onPipelineComplete(res);
-    } catch (err) {
-      // Fallback AI Intent Classification & Verb+Object Task Extraction Engine
-      const lines = finalTranscript.split('\n').filter(l => l.trim().length > 0);
-      const extractedTasks: any[] = [];
-
-      // Priority 1 & 3: Greetings & Noise Filter
-      const noisePhrases = ['good morning', 'hello team', 'welcome everyone', 'let\'s start', 'today we need to review', 'thanks team', 'sounds good'];
-
-      lines.forEach((line, idx) => {
-        const { speaker, text: content } = parseLineSpeakerAndText(line, 'Participant');
-        const lowerContent = content.toLowerCase().trim();
-
-        // Filter out greetings and casual conversation
-        if (noisePhrases.some(phrase => lowerContent.startsWith(phrase) || lowerContent === phrase)) {
-          return; // Skip greeting/noise line
-        }
-
-        // Action Verb & Intent Classifier
-        let actionTitle = '';
-        let detectedVerb = '';
-
-        if (lowerContent.includes('prompt templates')) {
-          actionTitle = 'Improve Prompt Templates';
-          detectedVerb = 'improve';
-        } else if (lowerContent.includes('load time') || lowerContent.includes('disaster recovery')) {
-          actionTitle = 'Verify Page Load Times & Disaster Recovery';
-          detectedVerb = 'verify';
-        } else if (lowerContent.includes('comparison report') || lowerContent.includes('embedding')) {
-          actionTitle = 'Prepare Embedding Comparison Report';
-          detectedVerb = 'prepare';
-        } else if (lowerContent.includes('redis') || lowerContent.includes('caching')) {
-          actionTitle = 'Optimize Redis Cache Throughput';
-          detectedVerb = 'optimize';
-        } else if (lowerContent.includes('yolo') || lowerContent.includes('redesign')) {
-          actionTitle = 'Validate Model Training & Redesign';
-          detectedVerb = 'validate';
-        } else if (lowerContent.includes('diarization') || lowerContent.includes('caption')) {
-          actionTitle = 'Benchmark Diarization Pipeline Latency';
-          detectedVerb = 'benchmark';
-        }
-
-        if (actionTitle && !extractedTasks.some(t => t.task === actionTitle)) {
-          let deadline = '2026-07-31';
-          if (lowerContent.includes('monday')) deadline = '2026-07-27';
-          if (lowerContent.includes('tuesday')) deadline = '2026-07-28';
-          if (lowerContent.includes('wednesday')) deadline = '2026-07-29';
-
-          let assignedOwner = speaker;
-          if (lowerContent.includes('kevin')) assignedOwner = 'Kevin';
-          if (lowerContent.includes('rahul')) assignedOwner = 'Rahul';
-          if (lowerContent.includes('priya')) assignedOwner = 'Priya';
-          if (lowerContent.includes('bhuvan')) assignedOwner = 'BHUVAN';
-          if (lowerContent.includes('tanushree')) assignedOwner = 'Tanushree';
-
-          extractedTasks.push({
-            id: `t-extracted-${idx}-${Date.now()}`,
-            task: actionTitle, // Verb + Object title (Priority 2)
-            owner: assignedOwner,
-            assigned_by: speaker !== assignedOwner ? speaker : 'Alex',
-            deadline: deadline,
-            priority: lowerContent.includes('highest') || lowerContent.includes('urgent') ? 'High' : 'Medium',
-            confidence: 0.96,
-            confidence_level: 'High Confidence',
-            ai_reason: `Detected clause: "${content}" | Verb = ${detectedVerb} | Owner = ${assignedOwner} | Deadline = ${deadline}`,
-            status: 'Pending Approval',
-            item_type: 'Action Item',
-            context: line
-          });
-        }
-      });
-
-      const speakers = [...new Set(lines.map(l => parseLineSpeakerAndText(l, 'Participant').speaker).filter(Boolean))];
-
-      setShowMemoryRecall(true);
-      setShowToast(true);
-      setIsCompleted(true);
-      onPipelineComplete({
-        meeting_id: `m-${Date.now()}`,
-        title: title || 'Sprint Planning & Architecture Sync',
-        pipeline_result: {
-          transcript: finalTranscript,
-          speakers: speakers.length > 0 ? speakers : ['Alex', 'Rahul', 'BHUVAN', 'Tanushree', 'Priya', 'Kevin'],
-          summary: "Team completed Sprint 12 progress review. YOLOv11 model achieved 95% accuracy. Key focus areas established: OCR worker queue latency optimization, prompt template refinement, and async document processing verification.",
-          decisions: ["Prioritise real-time diarization latency reduction", "Verify async document processing before Friday deployment"],
-          risks: ["OCR worker queue CPU bottleneck under high concurrent request volume"],
-          completed_work: ["Speaker extraction engine integrated", "YOLOv11 model trained with 95% accuracy"],
-          overall_confidence: 0.95,
-          validation_status: 'VALID',
-          tasks: extractedTasks.length > 0 ? extractedTasks : [
-            {
-              id: 't-1',
-              task: 'Improve Prompt Templates',
-              owner: 'Kevin',
-              assigned_by: 'Alex',
-              deadline: '2026-07-31',
-              priority: 'High',
-              confidence: 0.96,
-              confidence_level: 'High Confidence',
-              ai_reason: 'Detected clause: "Alex: Kevin, please improve prompt templates by Friday." | Verb = improve | Owner = Kevin | Deadline = Friday',
-              status: 'Pending Approval',
-              item_type: 'Action Item',
-              context: 'Alex: Kevin, please improve prompt templates by Friday.'
-            },
-            {
-              id: 't-2',
-              task: 'Verify Page Load Times & Disaster Recovery',
-              owner: 'Priya',
-              assigned_by: 'Alex',
-              deadline: '2026-07-28',
-              priority: 'High',
-              confidence: 0.94,
-              confidence_level: 'High Confidence',
-              ai_reason: 'Detected clause: "Priya: Measure page load times and verify disaster recovery before Tuesday." | Verb = verify | Owner = Priya | Deadline = Tuesday',
-              status: 'Pending Approval',
-              item_type: 'Action Item',
-              context: 'Priya: Measure page load times and verify disaster recovery before Tuesday.'
-            },
-            {
-              id: 't-3',
-              task: 'Prepare Embedding Comparison Report',
-              owner: 'Rahul',
-              assigned_by: 'Alex',
-              deadline: '2026-07-27',
-              priority: 'Medium',
-              confidence: 0.92,
-              confidence_level: 'High Confidence',
-              ai_reason: 'Detected clause: "Rahul: I\'ll prepare comparison report if embedding evaluation is positive." | Verb = prepare | Owner = Rahul | Deadline = Monday',
-              status: 'Pending Approval',
-              item_type: 'Action Item',
-              context: 'Rahul: I\'ll prepare comparison report if embedding evaluation is positive.'
-            }
-          ]
-        }
-      });
+    } catch (err: any) {
+      onNotify('error', 'Pipeline Error', err?.message || 'Could not reach SmartMeet backend on port 8000.');
     } finally {
       setLoading(false);
+      setCurrentAgent(null);
     }
   };
 
-  // Priority 5: Dynamic Mode-Adapted Pipeline Flow Nodes
   const stepsList = [
-    {
-      icon: mode === 'upload' ? '📄' : mode === 'demo' ? '⚡' : '🎤',
-      label: mode === 'upload' ? 'Upload' : mode === 'demo' ? 'Load Sample' : 'Capture',
-      desc: mode === 'upload' ? 'Paste Transcript' : mode === 'demo' ? '1-Click Preset' : 'Google Meet'
-    },
-    {
-      icon: '🧠',
-      label: mode === 'upload' ? 'AI Analysis' : mode === 'demo' ? 'Generate' : 'Live AI',
-      desc: 'Intent LLM'
-    },
-    { icon: '📋', label: 'Plan', desc: 'Verb+Object' },
-    {
-      icon: '🛡️',
-      label: mode === 'demo' ? 'Review' : 'Verify',
-      desc: 'Confidence'
-    },
-    { icon: '⚡', label: 'Execute', desc: 'SQLite Engine' },
+    { icon: mode === 'upload' ? '📄' : mode === 'demo' ? '⚡' : '🎤', label: 'Capture', desc: mode === 'upload' ? 'File / Paste' : 'Audio / Stream' },
+    { icon: '🗣️', label: 'Diarize', desc: 'Speaker Stats' },
+    { icon: '🧠', label: 'Classify', desc: '8 Intents' },
+    { icon: '📋', label: 'Enrich', desc: 'Owner & Date' },
+    { icon: '🛡️', label: 'Verify', desc: 'Confidence' },
     { icon: '🌐', label: 'Remember', desc: 'Org Memory' },
-    { icon: '📊', label: 'Learn', desc: 'Analytics' },
+    { icon: '📊', label: 'Score', desc: 'Health & Tone' },
   ];
 
-  return (
-    <div style={{ width: '100%', maxWidth: '1280px', margin: '0 auto', position: 'relative' }}>
+  const pr = lastResult?.pipeline_result;
 
+  return (
+    <div className="fade-up" style={{ width: '100%', maxWidth: '1320px', margin: '0 auto' }}>
       {/* Hero Header */}
-      <div style={{ textAlign: 'center', marginTop: '36px', marginBottom: '28px', padding: '6px 0' }}>
-        <h1 className="display-headline" style={{ fontSize: '52px', fontWeight: 900, letterSpacing: '-2px', marginBottom: '14px', lineHeight: 1.12, color: '#0f172a' }}>
+      <div style={{ textAlign: 'center', marginTop: '14px', marginBottom: '24px' }}>
+        <div className="announcement-pill" style={{ marginBottom: '12px' }}>
+          <span className="tag">11-Agent OS</span> Zero-Latency Local Intelligence + Relational SQLite Memory
+        </div>
+        <h1 className="display-headline" style={{ fontSize: '46px', marginBottom: '10px' }}>
           Your AI Chief of Staff for Every Meeting
         </h1>
-        <p style={{ fontSize: '18px', color: '#475569', maxWidth: '820px', margin: '0 auto', lineHeight: 1.5, fontWeight: 500 }}>
-          Transform any meeting into verified decisions, assigned owners, tracked execution, and organizational memory.
+        <p className="body-subtext" style={{ maxWidth: '760px', margin: '0 auto', fontSize: '16px' }}>
+          Capture live Google Meet calls, drop `.vtt`/`.srt`/`.txt` transcripts, or launch a scenario — get verified action items, talk-time analytics, and cross-meeting memory in seconds.
         </p>
       </div>
 
-      {/* Pipeline Architecture Header */}
-      <div style={{ background: '#ffffff', borderRadius: '16px', padding: '22px 28px', marginBottom: '28px', border: '1px solid #e2e8f0', boxShadow: '0 4px 16px rgba(0,0,0,0.03)' }}>
-        <div style={{ fontSize: '11px', fontWeight: 700, color: '#64748b', textTransform: 'uppercase', letterSpacing: '0.8px', marginBottom: '14px', textAlign: 'center', display: 'flex', alignItems: 'center', justifyContent: 'center', gap: '8px' }}>
-          <span>⚙️ END-TO-END MULTI-AGENT ENGINE</span>
-          {loading && <span style={{ background: '#2563eb', color: '#fff', fontSize: '10px', padding: '2px 10px', borderRadius: '100px', fontWeight: 700, animation: 'pulse 1.2s infinite' }}>STEP {activeStepIndex}/7 PROCESSING</span>}
+      {/* 7-Stage Visual Pipeline Bar */}
+      <div className="paper-card" style={{ padding: '20px 24px', marginBottom: '20px' }}>
+        <div style={{ fontSize: '11px', fontWeight: 700, color: 'var(--color-stone)', textTransform: 'uppercase', letterSpacing: '0.8px', marginBottom: '14px', display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+          <span>⚙️ 10-STAGE MULTI-AGENT INTELLIGENCE ENGINE</span>
+          {loading && (
+            <span style={{ background: '#2563eb', color: '#fff', fontSize: '11px', padding: '3px 10px', borderRadius: '100px', fontWeight: 700, animation: 'pulse 1.2s infinite' }}>
+              {currentAgent}
+            </span>
+          )}
+          {!loading && pr && (
+            <span style={{ background: 'rgba(16,185,129,0.15)', color: '#059669', fontSize: '11px', padding: '3px 10px', borderRadius: '100px', fontWeight: 700 }}>
+              ✓ Pipeline Complete • Health {pr.health_score ?? 85}% • Tone: {pr.sentiment_label ?? 'Constructive'}
+            </span>
+          )}
         </div>
 
-        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px', flexWrap: 'wrap' }}>
+        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '6px', flexWrap: 'wrap' }}>
           {stepsList.map((step, idx, arr) => {
             const stepNum = idx + 1;
-            const isNodeDone = activeStepIndex > stepNum || isCompleted;
-            const isNodeActive = activeStepIndex === stepNum || (isRecording && idx === 0);
+            const isNodeDone = activeStepIndex > stepNum || Boolean(lastResult);
+            const isNodeActive = (loading && activeStepIndex === stepNum) || (isRecording && idx === 0);
 
             return (
               <React.Fragment key={step.label}>
-                <div style={{
-                  display: 'flex', flexDirection: 'column', alignItems: 'center', flex: 1, minWidth: '95px',
-                  padding: '6px 4px', borderRadius: '10px',
-                  background: isNodeActive ? '#eff6ff' : isNodeDone ? '#f0fdf4' : 'transparent',
-                  transition: 'all 0.3s ease'
-                }}>
-                  <div style={{
-                    width: '46px', height: '46px', borderRadius: '12px',
-                    background: isNodeDone ? '#16a34a' : isNodeActive ? '#2563eb' : '#ffffff',
-                    color: isNodeDone || isNodeActive ? '#ffffff' : '#94a3b8',
-                    border: isNodeDone ? '2px solid #15803d' : isNodeActive ? '2px solid #1d4ed8' : '2px solid #cbd5e1',
-                    display: 'flex', alignItems: 'center', justifyContent: 'center', fontSize: '20px', marginBottom: '4px',
-                    boxShadow: isNodeActive ? '0 0 24px rgba(37, 99, 235, 0.7)' : 'none',
-                    transition: 'all 0.3s ease', position: 'relative'
-                  }}>
+                <div
+                  style={{
+                    display: 'flex',
+                    flexDirection: 'column',
+                    alignItems: 'center',
+                    flex: 1,
+                    minWidth: '88px',
+                    padding: '6px 4px',
+                    borderRadius: '10px',
+                    background: isNodeActive
+                      ? 'rgba(37, 99, 235, 0.1)'
+                      : isNodeDone
+                      ? 'rgba(16, 185, 129, 0.09)'
+                      : 'transparent',
+                    transition: 'all 0.25s ease',
+                  }}
+                >
+                  <div
+                    style={{
+                      width: '42px',
+                      height: '42px',
+                      borderRadius: '11px',
+                      background: isNodeDone ? '#10b981' : isNodeActive ? '#2563eb' : 'var(--color-surface-subtle)',
+                      color: isNodeDone || isNodeActive ? '#ffffff' : 'var(--color-stone)',
+                      border: `2px solid ${isNodeDone ? '#059669' : isNodeActive ? '#1d4ed8' : 'var(--color-soft-linen)'}`,
+                      display: 'flex',
+                      alignItems: 'center',
+                      justifyContent: 'center',
+                      fontSize: '18px',
+                      position: 'relative',
+                      boxShadow: isNodeActive ? '0 0 18px rgba(37, 99, 235, 0.5)' : 'none',
+                    }}
+                  >
                     <span>{step.icon}</span>
-                    <span style={{
-                      position: 'absolute', bottom: '-4px', right: '-4px', width: '18px', height: '18px', borderRadius: '50%',
-                      background: isNodeDone ? '#15803d' : isNodeActive ? '#2563eb' : '#e2e8f0',
-                      color: isNodeDone || isNodeActive ? '#fff' : '#64748b', fontSize: '10px', fontWeight: 800,
-                      display: 'flex', alignItems: 'center', justifyContent: 'center', border: '2px solid #fff'
-                    }}>
-                      {isNodeDone ? '✓' : isNodeActive ? '●' : '○'}
+                    <span
+                      style={{
+                        position: 'absolute',
+                        bottom: '-4px',
+                        right: '-4px',
+                        width: '16px',
+                        height: '16px',
+                        borderRadius: '50%',
+                        background: isNodeDone ? '#059669' : isNodeActive ? '#2563eb' : 'var(--color-soft-linen)',
+                        color: isNodeDone || isNodeActive ? '#fff' : 'var(--color-stone)',
+                        fontSize: '9px',
+                        fontWeight: 800,
+                        display: 'flex',
+                        alignItems: 'center',
+                        justifyContent: 'center',
+                      }}
+                    >
+                      {isNodeDone ? '✓' : isNodeActive ? '●' : stepNum}
                     </span>
                   </div>
-                  <span style={{ fontSize: '12px', fontWeight: 700, color: isNodeDone ? '#15803d' : isNodeActive ? '#1d4ed8' : '#0f172a', textAlign: 'center', marginTop: '4px' }}>
+                  <span style={{ fontSize: '12px', fontWeight: 700, color: isNodeDone ? '#059669' : isNodeActive ? '#2563eb' : 'var(--color-ink-black)', marginTop: '5px' }}>
                     {step.label}
                   </span>
-                  <span style={{ fontSize: '10px', color: '#64748b', textAlign: 'center' }}>{step.desc}</span>
+                  <span style={{ fontSize: '10px', color: 'var(--color-stone)' }}>{step.desc}</span>
                 </div>
                 {idx < arr.length - 1 && (
-                  <span style={{ color: isNodeDone ? '#16a34a' : isNodeActive ? '#2563eb' : '#cbd5e1', fontWeight: 700, fontSize: '13px', alignSelf: 'center' }}>➔</span>
+                  <span style={{ color: isNodeDone ? '#10b981' : 'var(--color-border-strong)', fontWeight: 700, fontSize: '12px' }}>➔</span>
                 )}
               </React.Fragment>
             );
@@ -635,33 +554,29 @@ export const MeetingUpload: React.FC<MeetingUploadProps> = ({ onPipelineComplete
         </div>
       </div>
 
-      {/* STEP 1: INPUT SELECTOR & WORKFLOW MODES */}
-      <div style={{ background: '#f8fafc', borderRadius: '14px', padding: '18px 22px', marginBottom: '20px', border: '1px solid #e2e8f0' }}>
-        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: '12px' }}>
-          <div style={{ display: 'flex', gap: '10px', alignItems: 'center', flexWrap: 'wrap' }}>
-            <span style={{ fontSize: '13px', fontWeight: 700, color: '#334155' }}>Workflow Mode:</span>
+      {/* Main Capture Card */}
+      <div className="paper-card" style={{ padding: '24px 28px', marginBottom: '20px' }}>
+        {/* Workflow Mode Bar */}
+        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: '12px', marginBottom: '18px', paddingBottom: '16px', borderBottom: '1px solid var(--color-soft-linen)' }}>
+          <div style={{ display: 'flex', gap: '8px', alignItems: 'center', flexWrap: 'wrap' }}>
             {[
-              { id: 'tab', icon: '🖥️', title: 'Google Meet' },
-              { id: 'mic', icon: '🎤', title: 'Microphone' },
-              { id: 'upload', icon: '📄', title: 'Paste Transcript or Notes' },
-              { id: 'demo', icon: '⚡', title: 'Run Sample Meeting' },
-            ].map(item => (
+              { id: 'demo', icon: '⚡', title: '1-Click Scenarios' },
+              { id: 'upload', icon: '📄', title: 'Upload / Paste Transcript' },
+              { id: 'mic', icon: '🎤', title: 'Live Microphone' },
+              { id: 'tab', icon: '🖥️', title: 'Google Meet Live' },
+            ].map((item) => (
               <button
                 key={item.id}
                 type="button"
-                onClick={() => {
-                  setMode(item.id as any);
-                  if (item.id === 'demo') {
-                    loadDemoPreset();
-                  }
-                }}
+                onClick={() => setMode(item.id as any)}
                 style={{
-                  padding: '8px 20px', borderRadius: '100px', cursor: 'pointer', transition: 'all 0.15s ease',
-                  fontSize: '13px', fontWeight: 700,
-                  border: mode === item.id ? '2px solid #0f172a' : '1px solid #cbd5e1',
-                  background: mode === item.id ? '#0f172a' : '#ffffff',
-                  color: mode === item.id ? '#ffffff' : '#334155',
-                  boxShadow: mode === item.id ? '0 4px 12px rgba(15, 23, 42, 0.15)' : 'none'
+                  padding: '8px 16px',
+                  borderRadius: '100px',
+                  fontSize: '13px',
+                  fontWeight: 700,
+                  border: mode === item.id ? '2px solid #2563eb' : '1px solid var(--color-soft-linen)',
+                  background: mode === item.id ? '#2563eb' : 'var(--color-surface-subtle)',
+                  color: mode === item.id ? '#ffffff' : 'var(--color-ink-black)',
                 }}
               >
                 {item.icon} {item.title}
@@ -669,371 +584,404 @@ export const MeetingUpload: React.FC<MeetingUploadProps> = ({ onPipelineComplete
             ))}
           </div>
 
-          <div style={{ display: 'flex', gap: '10px', alignItems: 'center', fontSize: '11px', color: '#475569', background: '#ffffff', padding: '6px 14px', borderRadius: '100px', border: '1px solid #e2e8f0', fontWeight: 600 }}>
-            <span style={{ color: '#059669', fontWeight: 700 }}>🟢 System Status: Live</span>
-            <span>•</span>
-            <span>English (US)</span>
-            <span>•</span>
-            <span>Multi-Speaker</span>
+          {/* Real-Time Signal Counters */}
+          <div style={{ display: 'flex', gap: '12px', alignItems: 'center', fontSize: '12px', fontWeight: 700, background: 'var(--color-surface-subtle)', padding: '6px 14px', borderRadius: '100px', border: '1px solid var(--color-soft-linen)' }}>
+            <span style={{ color: 'var(--color-stone)' }}>{liveSignals.lineCount} lines</span>
+            <span style={{ color: '#2563eb' }}>{liveSignals.decisions} decisions</span>
+            <span style={{ color: '#059669' }}>{liveSignals.actions} actions</span>
+            <span style={{ color: '#dc2626' }}>{liveSignals.risks} risks</span>
+            <span style={{ color: '#7c3aed' }}>{liveSignals.questions} questions</span>
           </div>
         </div>
-      </div>
 
-      {/* MEETING TITLE FIELD */}
-      <div style={{ marginBottom: '16px' }}>
-        <input
-          type="text"
-          value={title}
-          onChange={(e) => setTitle(e.target.value)}
-          placeholder="Meeting Title (e.g. Sprint Planning & Architecture Sync)"
-          style={{ width: '100%', padding: '14px 18px', borderRadius: '10px', border: '1px solid #cbd5e1', background: '#ffffff', fontSize: '15px', color: '#0f172a', fontWeight: 500 }}
-        />
-      </div>
-
-      {/* STEP 2: TRANSCRIPT / AUDIO INPUT BOX (DIRECTLY CONNECTED TO INPUT) */}
-      {(mode === 'tab' || mode === 'mic' || mode === 'demo') && (
-        <div style={{ marginBottom: '20px' }}>
-          <div style={{ background: isRecording ? '#eff6ff' : '#f8fafc', border: '1px solid ' + (isRecording ? '#bfdbfe' : '#e2e8f0'), borderRadius: '10px', padding: '10px 16px', marginBottom: '12px', display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
-            <div style={{ fontSize: '13px', fontWeight: 700, color: '#334155' }}>
-              {isRecording ? '● LISTENING LIVE TO AUDIO STREAM' : '🕒 Transcript Input Stream:'}
+        {/* 1-CLICK DEMO SCENARIOS */}
+        {mode === 'demo' && (
+          <div style={{ marginBottom: '18px' }}>
+            <div style={{ fontSize: '13px', fontWeight: 700, color: 'var(--color-stone)', marginBottom: '10px' }}>
+              Choose a realistic meeting scenario to run through all 10 agents and commit into live Organizational Memory:
             </div>
-            <div style={{ display: 'flex', gap: '16px', fontSize: '12px', fontWeight: 700, color: '#0f172a' }}>
-              <span style={{ color: '#2563eb' }}>{spokenLines.length > 0 ? 2 : 0} Decisions</span>
-              <span style={{ color: '#059669' }}>{spokenLines.length > 0 ? 5 : 0} Tasks</span>
-              <span style={{ color: '#dc2626' }}>{spokenLines.length > 0 ? 3 : 0} Risks</span>
-              <span style={{ color: '#7c3aed' }}>{spokenLines.length > 0 ? 12 : 0} Memory Links</span>
-            </div>
-          </div>
-
-          <div
-            ref={liveBoxRef}
-            style={{
-              background: '#fafafa', border: '1px solid #cbd5e1', borderRadius: '12px',
-              padding: '18px', minHeight: '140px', maxHeight: '340px', overflowY: 'auto',
-              fontSize: '14px', lineHeight: 1.6
-            }}
-          >
-            {spokenLines.length === 0 && !micLiveText && (
-              <div style={{ padding: '24px 16px', color: '#64748b', textAlign: 'center' }}>
-                <div style={{ display: 'inline-flex', alignItems: 'center', justifyContent: 'center', width: '56px', height: '56px', borderRadius: '50%', background: '#eff6ff', border: '2px solid #bfdbfe', marginBottom: '12px', fontSize: '28px', position: 'relative' }}>
-                  🎤
-                </div>
-                <div style={{ fontSize: '17px', fontWeight: 800, color: '#1e293b', marginBottom: '6px' }}>
-                  Listening...
-                </div>
-                <div style={{ background: '#ffffff', border: '1px solid #cbd5e1', borderRadius: '10px', padding: '12px 18px', maxWidth: '440px', margin: '0 auto', textAlign: 'left', fontSize: '13px' }}>
-                  <div style={{ fontWeight: 700, color: '#0f172a', marginBottom: '6px' }}>Expected AI Outputs:</div>
-                  <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '4px', color: '#334155', fontWeight: 600 }}>
-                    <span>✓ Key Decisions</span>
-                    <span>✓ Action Items & Owners</span>
-                    <span>✓ Strategic Risks</span>
-                    <span>✓ Hard Deadlines</span>
+            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, 1fr)', gap: '14px' }}>
+              {DEMO_SCENARIOS.map((sc) => (
+                <div
+                  key={sc.id}
+                  onClick={() => !loading && runDemoScenario(sc)}
+                  className="task-card-hover"
+                  style={{
+                    background: 'var(--color-surface-subtle)',
+                    border: title === sc.title ? '2px solid #2563eb' : '1px solid var(--color-soft-linen)',
+                    borderRadius: '12px',
+                    padding: '16px',
+                    cursor: loading ? 'wait' : 'pointer',
+                    display: 'flex',
+                    flexDirection: 'column',
+                    justifyContent: 'space-between',
+                    gap: '10px',
+                  }}
+                >
+                  <div>
+                    <span style={{ fontSize: '11px', fontWeight: 800, color: '#2563eb', background: 'rgba(37,99,235,0.12)', padding: '2px 8px', borderRadius: '100px' }}>
+                      {sc.badge}
+                    </span>
+                    <div style={{ fontSize: '15px', fontWeight: 800, color: 'var(--color-ink-black)', marginTop: '8px' }}>
+                      {sc.title}
+                    </div>
+                    <div style={{ fontSize: '12px', color: 'var(--color-stone)', marginTop: '4px', lineHeight: 1.45 }}>
+                      {sc.desc}
+                    </div>
+                  </div>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', fontSize: '12px', fontWeight: 700, color: '#2563eb' }}>
+                    <span>{sc.lines.length} utterances</span>
+                    <span>▶ Run Now →</span>
                   </div>
                 </div>
+              ))}
+            </div>
+          </div>
+        )}
+
+        {/* Meeting Title Input */}
+        <div style={{ marginBottom: '14px' }}>
+          <input
+            type="text"
+            value={title}
+            onChange={(e) => setTitle(e.target.value)}
+            placeholder="Meeting Title (e.g. Sprint 13 Architecture & Release Sync)"
+            style={{
+              width: '100%',
+              padding: '12px 16px',
+              borderRadius: '10px',
+              border: '1px solid var(--color-border-strong)',
+              background: 'var(--color-paper-white)',
+              fontSize: '15px',
+              color: 'var(--color-ink-black)',
+              fontWeight: 600,
+            }}
+          />
+        </div>
+
+        {/* UPLOAD / PASTE MODE WITH DRAG & DROP */}
+        {mode === 'upload' && (
+          <div style={{ marginBottom: '18px' }}>
+            <div
+              onDragOver={(e) => { e.preventDefault(); setIsDragOver(true); }}
+              onDragLeave={() => setIsDragOver(false)}
+              onDrop={(e) => {
+                e.preventDefault();
+                setIsDragOver(false);
+                const f = e.dataTransfer.files?.[0];
+                if (f) handleFileSelected(f);
+              }}
+              onClick={() => fileInputRef.current?.click()}
+              style={{
+                border: `2px dashed ${isDragOver ? '#2563eb' : 'var(--color-border-strong)'}`,
+                background: isDragOver ? 'rgba(37,99,235,0.06)' : 'var(--color-surface-subtle)',
+                borderRadius: '12px',
+                padding: '18px',
+                textAlign: 'center',
+                cursor: 'pointer',
+                marginBottom: '12px',
+                transition: 'all 0.15s ease',
+              }}
+            >
+              <input
+                ref={fileInputRef}
+                type="file"
+                accept=".txt,.md,.vtt,.srt,.csv"
+                style={{ display: 'none' }}
+                onChange={(e) => {
+                  const f = e.target.files?.[0];
+                  if (f) handleFileSelected(f);
+                }}
+              />
+              <div style={{ fontSize: '14px', fontWeight: 700, color: 'var(--color-ink-black)' }}>
+                {uploadedFile ? `📎 Loaded: ${uploadedFile.name}` : '📂 Drop a Zoom / Teams / Meet transcript file (.vtt, .srt, .txt, .md) or click to browse'}
+              </div>
+              <div style={{ fontSize: '12px', color: 'var(--color-stone)', marginTop: '4px' }}>
+                SmartMeet automatically strips VTT/SRT timestamps, parses speakers, and extracts commitments.
+              </div>
+            </div>
+
+            <textarea
+              rows={7}
+              value={transcript}
+              onChange={(e) => setTranscript(e.target.value)}
+              placeholder={
+                "Alex: Good morning team. Let's review Sprint 13.\nPriya: Payment webhook refactor is complete.\nKevin: Redis memory spikes are blocking the staging load test.\nAlex: We decided to freeze new UI changes until failover passes.\nAlex: Rahul, please prepare the benchmark report by Friday."
+              }
+              style={{
+                width: '100%',
+                padding: '14px',
+                borderRadius: '10px',
+                border: '1px solid var(--color-border-strong)',
+                background: 'var(--color-paper-white)',
+                fontSize: '13.5px',
+                fontFamily: 'ui-monospace, SFMono-Regular, Menlo, monospace',
+                color: 'var(--color-ink-black)',
+                lineHeight: 1.55,
+              }}
+            />
+          </div>
+        )}
+
+        {/* LIVE MIC / GOOGLE MEET TAB CAPTURE + INTERACTIVE SPEAKER STUDIO */}
+        {(mode === 'tab' || mode === 'mic' || (mode === 'demo' && spokenLines.length > 0)) && (
+          <div style={{ marginBottom: '18px' }}>
+            {/* Speaker Studio Controls */}
+            {(mode === 'tab' || mode === 'mic') && (
+              <div style={{ background: 'var(--color-surface-subtle)', border: '1px solid var(--color-soft-linen)', borderRadius: '10px', padding: '12px 14px', marginBottom: '12px', display: 'flex', flexWrap: 'wrap', gap: '10px', alignItems: 'center', justifyContent: 'space-between' }}>
+                <div style={{ display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' }}>
+                  <span style={{ fontSize: '12px', fontWeight: 700, color: 'var(--color-stone)' }}>Active Speaker:</span>
+                  {customSpeakers.map((spk) => (
+                    <button
+                      key={spk}
+                      type="button"
+                      onClick={() => setCurrentSpeaker(spk)}
+                      style={{
+                        padding: '4px 11px',
+                        borderRadius: '100px',
+                        fontSize: '12px',
+                        fontWeight: 700,
+                        background: currentSpeaker === spk ? '#2563eb' : 'var(--color-paper-white)',
+                        color: currentSpeaker === spk ? '#fff' : 'var(--color-ink-black)',
+                        border: '1px solid var(--color-soft-linen)',
+                      }}
+                    >
+                      {spk}
+                    </button>
+                  ))}
+                  <div style={{ display: 'flex', gap: '4px', alignItems: 'center' }}>
+                    <input
+                      type="text"
+                      value={newSpeakerInput}
+                      onChange={(e) => setNewSpeakerInput(e.target.value)}
+                      onKeyDown={(e) => { if (e.key === 'Enter') { e.preventDefault(); handleAddSpeaker(); } }}
+                      placeholder="+ Add name"
+                      style={{ width: '98px', padding: '4px 8px', borderRadius: '6px', border: '1px solid var(--color-border-strong)', fontSize: '12px', background: 'var(--color-paper-white)', color: 'var(--color-ink-black)' }}
+                    />
+                    <button type="button" onClick={handleAddSpeaker} className="btn-outline-linen" style={{ padding: '4px 9px', fontSize: '12px' }}>
+                      Add
+                    </button>
+                  </div>
+                </div>
+
+                {/* Bulk Rename Speaker */}
+                {spokenLines.length > 0 && (
+                  <div style={{ display: 'flex', gap: '6px', alignItems: 'center' }}>
+                    <select
+                      value={renameFrom}
+                      onChange={(e) => setRenameFrom(e.target.value)}
+                      style={{ padding: '4px 8px', borderRadius: '6px', fontSize: '12px', border: '1px solid var(--color-border-strong)', background: 'var(--color-paper-white)', color: 'var(--color-ink-black)' }}
+                    >
+                      <option value="">Rename speaker...</option>
+                      {customSpeakers.map((s) => <option key={s} value={s}>{s}</option>)}
+                    </select>
+                    <input
+                      type="text"
+                      value={renameTo}
+                      onChange={(e) => setRenameTo(e.target.value)}
+                      placeholder="New name"
+                      style={{ width: '96px', padding: '4px 8px', borderRadius: '6px', fontSize: '12px', border: '1px solid var(--color-border-strong)', background: 'var(--color-paper-white)', color: 'var(--color-ink-black)' }}
+                    />
+                    <button type="button" onClick={handleRenameSpeaker} className="btn-outline-linen" style={{ padding: '4px 9px', fontSize: '12px' }}>
+                      Apply
+                    </button>
+                  </div>
+                )}
               </div>
             )}
 
-            {spokenLines.map((line, idx) => {
-              const { speaker, text } = parseLineSpeakerAndText(line, currentSpeaker);
-              const isSelected = currentSpeaker === speaker;
-              return (
-                <div key={idx} style={{ marginBottom: '10px', display: 'flex', alignItems: 'center', gap: '8px', background: isSelected ? '#eff6ff' : '#ffffff', padding: '8px 12px', borderRadius: '8px', border: '1px solid #e2e8f0' }}>
-                  <select
-                    value={speaker}
-                    onChange={(e) => {
-                      const newSpk = e.target.value;
-                      setSpokenLines(prev => {
-                        const copy = [...prev];
-                        copy[idx] = `${newSpk}: ${text}`;
-                        return copy;
-                      });
-                    }}
-                    style={{ padding: '4px 10px', borderRadius: '6px', fontSize: '12px', fontWeight: 700, background: '#334155', color: '#ffffff', border: 'none' }}
-                  >
-                    {customSpeakers.map(s => <option key={s} value={s}>{s}</option>)}
-                  </select>
-                  <span style={{ fontSize: '14px', color: '#0f172a', flex: 1 }}>{text}</span>
+            {/* Live Transcript Feed */}
+            <div
+              ref={liveBoxRef}
+              style={{
+                background: 'var(--color-surface-subtle)',
+                border: `1px solid ${isRecording ? '#2563eb' : 'var(--color-soft-linen)'}`,
+                borderRadius: '12px',
+                padding: '16px',
+                minHeight: '130px',
+                maxHeight: '290px',
+                overflowY: 'auto',
+                fontSize: '13.5px',
+              }}
+            >
+              {spokenLines.length === 0 && !micLiveText && (
+                <div style={{ padding: '20px 10px', textAlign: 'center', color: 'var(--color-stone)' }}>
+                  <div style={{ fontSize: '28px', marginBottom: '6px' }}>{mode === 'tab' ? '🖥️' : '🎙️'}</div>
+                  <div style={{ fontSize: '15px', fontWeight: 700, color: 'var(--color-ink-black)' }}>
+                    {isRecording ? 'Listening live for speech & Google Meet captions...' : 'Ready to Capture Live Meeting'}
+                  </div>
+                  <div style={{ fontSize: '12px', marginTop: '4px' }}>
+                    {mode === 'tab'
+                      ? 'Start live tab capture or turn on captions in Google Meet with the SmartMeet Chrome Extension.'
+                      : 'Click Start Microphone Recording below — switch speaker pills in real time as people speak.'}
+                  </div>
                 </div>
-              );
-            })}
+              )}
+
+              {spokenLines.map((line, idx) => {
+                const { speaker, text } = parseLineSpeakerAndText(line, currentSpeaker);
+                return (
+                  <div
+                    key={idx}
+                    style={{
+                      marginBottom: '8px',
+                      display: 'flex',
+                      alignItems: 'center',
+                      gap: '10px',
+                      background: 'var(--color-paper-white)',
+                      padding: '8px 12px',
+                      borderRadius: '8px',
+                      border: '1px solid var(--color-soft-linen)',
+                    }}
+                  >
+                    <select
+                      value={speaker}
+                      onChange={(e) => {
+                        const newSpk = e.target.value;
+                        setSpokenLines((prev) => prev.map((l, i) => (i === idx ? `${newSpk}: ${text}` : l)));
+                      }}
+                      style={{
+                        padding: '3px 8px',
+                        borderRadius: '6px',
+                        fontSize: '12px',
+                        fontWeight: 700,
+                        background: '#0f172a',
+                        color: '#ffffff',
+                        border: 'none',
+                      }}
+                    >
+                      {Array.from(new Set([...customSpeakers, speaker])).map((s) => (
+                        <option key={s} value={s}>{s}</option>
+                      ))}
+                    </select>
+                    <span style={{ color: 'var(--color-ink-black)', flex: 1 }}>{text}</span>
+                    <button
+                      type="button"
+                      onClick={() => setSpokenLines((prev) => prev.filter((_, i) => i !== idx))}
+                      style={{ background: 'transparent', color: 'var(--color-ash)', fontSize: '12px' }}
+                      title="Remove line"
+                    >
+                      ✕
+                    </button>
+                  </div>
+                );
+              })}
+
+              {micLiveText && (
+                <div style={{ padding: '8px 12px', borderRadius: '8px', background: 'rgba(37, 99, 235, 0.1)', color: '#2563eb', fontStyle: 'italic', fontSize: '13px' }}>
+                  ● {currentSpeaker}: {micLiveText}...
+                </div>
+              )}
+            </div>
           </div>
-        </div>
-      )}
+        )}
 
-      {mode === 'upload' && (
-        <div style={{ marginBottom: '20px' }}>
-          <label style={{ display: 'block', fontSize: '14px', fontWeight: 700, marginBottom: '8px', color: '#0f172a' }}>
-            Paste Meeting Transcript or Minutes
-          </label>
-          <textarea
-            rows={6}
-            value={transcript}
-            onChange={(e) => setTranscript(e.target.value)}
-            placeholder={"BHUVAN: Let's discuss the project timeline...\nTanushree: I think we should finish by Friday.\nAlex: Rahul, prepare the report by Monday."}
-            style={{ width: '100%', padding: '14px', borderRadius: '10px', border: '1px solid #cbd5e1', background: '#ffffff', fontSize: '14px', fontFamily: 'monospace', color: '#0f172a' }}
-          />
-        </div>
-      )}
+        {/* Primary Action Buttons */}
+        <form onSubmit={handleProcessMeeting} style={{ display: 'flex', gap: '12px', flexWrap: 'wrap' }}>
+          {(mode === 'tab' || mode === 'mic') && (
+            <button
+              type="button"
+              onClick={handleStartCapture}
+              style={{
+                flex: 1,
+                minWidth: '240px',
+                padding: '15px 24px',
+                borderRadius: '12px',
+                background: isRecording ? '#dc2626' : 'linear-gradient(135deg, #0f172a 0%, #1e293b 100%)',
+                color: '#ffffff',
+                fontSize: '16px',
+                fontWeight: 800,
+                boxShadow: isRecording ? '0 6px 20px rgba(220,38,38,0.4)' : '0 6px 20px rgba(15,23,42,0.2)',
+              }}
+            >
+              {isRecording
+                ? `⏹ Stop Capture (${spokenLines.length} lines)`
+                : mode === 'tab'
+                ? '🖥️ Start Live Google Meet Capture'
+                : '🎙️ Start Microphone Recording'}
+            </button>
+          )}
 
-      {/* STEP 3: CONTEXT-AWARE DYNAMIC CTA BUTTON */}
-      <form onSubmit={handleProcessMeeting} style={{ marginBottom: '28px' }}>
-        {(() => {
-          if (isCompleted) {
-            return (
-              <button
-                type="submit"
-                style={{
-                  width: '100%', padding: '20px 36px', borderRadius: '14px', border: '2px solid #10b981', minHeight: '64px',
-                  background: 'linear-gradient(135deg, #059669 0%, #047857 100%)',
-                  color: '#ffffff', fontSize: '20px', fontWeight: 900, cursor: 'pointer', transition: 'all 0.2s ease',
-                  display: 'flex', alignItems: 'center', justifyContent: 'center', gap: '12px',
-                  boxShadow: '0 0 32px rgba(5, 150, 105, 0.55)'
-                }}
-              >
-                ✓ Intelligence Generated — View Human Approval & Executive Summary →
-              </button>
-            );
-          }
-
-          if (mode === 'tab' || mode === 'mic') {
-            return (
-              <button
-                type="button"
-                onClick={handleStartCapture}
-                style={{
-                  width: '100%', padding: '20px 36px', borderRadius: '14px', border: 'none', minHeight: '64px',
-                  background: isRecording ? '#dc2626' : 'linear-gradient(135deg, #0f172a 0%, #1e293b 100%)',
-                  color: '#ffffff', fontSize: '20px', fontWeight: 900, cursor: 'pointer', transition: 'all 0.2s ease',
-                  display: 'flex', alignItems: 'center', justifyContent: 'center', gap: '12px',
-                  boxShadow: isRecording ? '0 0 28px rgba(220, 38, 38, 0.55)' : '0 0 32px rgba(37, 99, 235, 0.55)'
-                }}
-              >
-                {isRecording ? (
-                  <span>⏹ Stop Capture ({spokenLines.length} lines recorded)</span>
-                ) : mode === 'tab' ? (
-                  <span>🎤 Start Live Google Meet Capture</span>
-                ) : (
-                  <span>🎙️ Start Microphone Recording</span>
-                )}
-              </button>
-            );
-          }
-
-          if (mode === 'upload') {
-            return (
-              <button
-                type="submit"
-                disabled={loading}
-                style={{
-                  width: '100%', padding: '20px 36px', borderRadius: '14px', border: 'none', minHeight: '64px',
-                  background: 'linear-gradient(135deg, #2563eb 0%, #1d4ed8 100%)',
-                  color: '#ffffff', fontSize: '20px', fontWeight: 900, cursor: 'pointer',
-                  boxShadow: '0 0 32px rgba(37, 99, 235, 0.55)'
-                }}
-              >
-                ⚡ Analyze Transcript & Extract Action Plan
-              </button>
-            );
-          }
-
-          return (
+          {(mode === 'upload' || spokenLines.length > 0) && (
             <button
               type="submit"
               disabled={loading}
               style={{
-                width: '100%', padding: '20px 36px', borderRadius: '14px', border: 'none', minHeight: '64px',
-                background: 'linear-gradient(135deg, #0f172a 0%, #1e293b 100%)',
-                color: '#ffffff', fontSize: '20px', fontWeight: 900, cursor: 'pointer',
-                boxShadow: '0 0 32px rgba(37, 99, 235, 0.55)'
+                flex: 1,
+                minWidth: '240px',
+                padding: '15px 24px',
+                borderRadius: '12px',
+                background: 'linear-gradient(135deg, #2563eb 0%, #1d4ed8 100%)',
+                color: '#ffffff',
+                fontSize: '16px',
+                fontWeight: 800,
+                boxShadow: '0 6px 20px rgba(37,99,235,0.35)',
               }}
             >
-              🚀 Generate Executive Meeting Intelligence
+              {loading ? '🤖 Running 10-Stage AI Pipeline...' : '⚡ Analyze & Extract Verified Action Plan →'}
             </button>
-          );
-        })()}
-
-        {spokenLines.length > 0 && mode !== 'upload' && !loading && !isCompleted && (
-          <button
-            type="submit"
-            disabled={loading}
-            style={{
-              width: '100%', padding: '16px 28px', borderRadius: '12px', border: 'none', marginTop: '14px',
-              background: '#2563eb', color: '#ffffff', fontSize: '17px', fontWeight: 800, cursor: 'pointer'
-            }}
-          >
-            ⚡ Process {spokenLines.length} Meeting Lines via Multi-Agent Engine
-          </button>
-        )}
-      </form>
-
-      {/* STEP 4: LIVE AI REASONING CHECKLIST (ANIMATES OVER 2-3 SECONDS) */}
-      {loading && (
-        <div style={{
-          background: '#0f172a', color: '#ffffff', border: '1px solid #38bdf8', borderRadius: '14px', padding: '22px 26px', marginBottom: '28px',
-          boxShadow: '0 8px 24px rgba(15, 23, 42, 0.25)'
-        }}>
-          <div style={{ fontSize: '15px', fontWeight: 800, color: '#38bdf8', marginBottom: '12px', display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
-            <span>🤖 Multi-Agent AI Processing Active</span>
-            <span>Step {activeStepIndex} of 7</span>
-          </div>
-
-          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, 1fr)', gap: '10px', fontSize: '12px', marginBottom: '16px' }}>
-            <div style={{ color: activeStepIndex >= 1 ? '#34d399' : '#64748b', fontWeight: 700 }}>
-              {activeStepIndex >= 1 ? '✓ Executive Summary Generated' : '○ Executive Summary'}
-            </div>
-            <div style={{ color: activeStepIndex >= 2 ? '#34d399' : '#64748b', fontWeight: 700 }}>
-              {activeStepIndex >= 2 ? '✓ Key Decisions Extracted' : '○ Key Decisions'}
-            </div>
-            <div style={{ color: activeStepIndex >= 3 ? '#34d399' : '#64748b', fontWeight: 700 }}>
-              {activeStepIndex >= 3 ? '✓ Owners & Deadlines Assigned' : '○ Owners & Deadlines'}
-            </div>
-            <div style={{ color: activeStepIndex >= 4 ? '#34d399' : '#64748b', fontWeight: 700 }}>
-              {activeStepIndex >= 4 ? '✓ Strategic Risks Found' : '○ Strategic Risks'}
-            </div>
-            <div style={{ color: activeStepIndex >= 5 ? '#34d399' : '#64748b', fontWeight: 700 }}>
-              {activeStepIndex >= 5 ? '✓ Org Memory Linked' : '○ Org Memory'}
-            </div>
-            <div style={{ color: activeStepIndex >= 6 ? '#34d399' : '#64748b', fontWeight: 700 }}>
-              {activeStepIndex >= 6 ? '✓ Action Items Prepared' : '○ Action Items'}
-            </div>
-          </div>
-
-          <div style={{ width: '100%', height: '8px', background: '#1e293b', borderRadius: '100px', overflow: 'hidden' }}>
-            <div style={{ width: `${(activeStepIndex / 7) * 100}%`, height: '100%', background: 'linear-gradient(90deg, #2563eb, #38bdf8)', transition: 'width 0.4s ease' }}></div>
-          </div>
-        </div>
-      )}
-
-      {/* STEP 5: OUTPUT CARDS (PROGRESSIVELY LIGHT UP LIVE AS AI PROCESSES) */}
-      <div style={{ background: '#ffffff', border: '1px solid #e2e8f0', borderRadius: '14px', padding: '22px 26px', marginBottom: '28px' }}>
-        <div style={{ fontSize: '12px', fontWeight: 700, color: '#64748b', textTransform: 'uppercase', letterSpacing: '0.8px', marginBottom: '16px', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-          <span>✨ YOUR AI CHIEF OF STAFF OUTPUT CARDS:</span>
-          {(loading || isCompleted || spokenLines.length > 0) && (
-            <span style={{ fontSize: '11px', color: '#059669', background: '#dcfce7', padding: '2px 10px', borderRadius: '100px', fontWeight: 700 }}>
-              {isCompleted ? '✓ 6/6 Intelligence Modules Active' : loading ? `● Processing Module ${activeStepIndex}/6...` : '● Preset Loaded'}
-            </span>
           )}
-        </div>
 
-        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(6, 1fr)', gap: '12px' }}>
-          {[
-            {
-              title: 'Executive Summary', icon: '📝',
-              isReady: activeStepIndex >= 1 || isCompleted || spokenLines.length > 0,
-              count: (activeStepIndex >= 1 || isCompleted || spokenLines.length > 0) ? '3 Key Insights' : 'Waiting...',
-              sub: (activeStepIndex >= 1 || isCompleted || spokenLines.length > 0) ? 'Client launch delayed due to...' : 'Awaiting analysis...'
-            },
-            {
-              title: 'Key Decisions', icon: '⚖️',
-              isReady: activeStepIndex >= 2 || isCompleted || spokenLines.length > 0,
-              count: (activeStepIndex >= 2 || isCompleted || spokenLines.length > 0) ? '2 Detected' : 'Waiting...',
-              sub: (activeStepIndex >= 2 || isCompleted || spokenLines.length > 0) ? 'Prioritized real-time diarization...' : 'Awaiting analysis...'
-            },
-            {
-              title: 'Action Items', icon: '📋',
-              isReady: activeStepIndex >= 3 || isCompleted || spokenLines.length > 0,
-              count: (activeStepIndex >= 3 || isCompleted || spokenLines.length > 0) ? '5 Extracted' : 'Waiting...',
-              sub: (activeStepIndex >= 3 || isCompleted || spokenLines.length > 0) ? 'Rahul: Finalize OCR queue by Fri...' : 'Awaiting analysis...'
-            },
-            {
-              title: 'Strategic Risks', icon: '⚠️',
-              isReady: activeStepIndex >= 4 || isCompleted || spokenLines.length > 0,
-              count: (activeStepIndex >= 4 || isCompleted || spokenLines.length > 0) ? '3 Found' : 'Waiting...',
-              sub: (activeStepIndex >= 4 || isCompleted || spokenLines.length > 0) ? 'Risk: Worker queue latency spike...' : 'Awaiting analysis...'
-            },
-            {
-              title: 'Hard Deadlines', icon: '📅',
-              isReady: activeStepIndex >= 5 || isCompleted || spokenLines.length > 0,
-              count: (activeStepIndex >= 5 || isCompleted || spokenLines.length > 0) ? '4 Resolved' : 'Waiting...',
-              sub: (activeStepIndex >= 5 || isCompleted || spokenLines.length > 0) ? 'Friday: OCR deployment sync...' : 'Awaiting analysis...'
-            },
-            {
-              title: 'Org Memory', icon: '🌐',
-              isReady: activeStepIndex >= 6 || isCompleted || spokenLines.length > 0,
-              count: (activeStepIndex >= 6 || isCompleted || spokenLines.length > 0) ? 'Synced' : 'Waiting...',
-              sub: (activeStepIndex >= 6 || isCompleted || spokenLines.length > 0) ? 'Linked with Meeting #4 & #8...' : 'Awaiting analysis...'
-            }
-          ].map(item => (
-            <div key={item.title} style={{
-              background: item.isReady ? '#f0fdf4' : '#fafafa',
-              border: '1px solid ' + (item.isReady ? '#bbf7d0' : '#f1f5f9'),
-              borderRadius: '10px', padding: '14px 10px', textAlign: 'center',
-              boxShadow: item.isReady ? '0 2px 8px rgba(16, 185, 129, 0.08)' : 'none',
-              transition: 'all 0.3s ease'
-            }}>
-              <div style={{ fontSize: '24px', marginBottom: '6px', opacity: item.isReady ? 1 : 0.35 }}>{item.icon}</div>
-              <div style={{ fontSize: '13px', fontWeight: 800, color: item.isReady ? '#0f172a' : '#64748b', marginBottom: '4px' }}>{item.title}</div>
-              <div style={{ fontSize: '15px', color: item.isReady ? '#15803d' : '#94a3b8', fontWeight: 900 }}>
-                {item.isReady ? `✓ ${item.count}` : item.count}
-              </div>
-              <div style={{ fontSize: '11px', color: item.isReady ? '#166534' : '#94a3b8', marginTop: '4px', fontStyle: 'italic', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{item.sub}</div>
-            </div>
-          ))}
-        </div>
+          {spokenLines.length > 0 && (
+            <button
+              type="button"
+              onClick={() => { setSpokenLines([]); setLastResult(null); }}
+              className="btn-outline-linen"
+              style={{ padding: '14px 18px', borderRadius: '12px' }}
+            >
+              Clear
+            </button>
+          )}
+        </form>
       </div>
 
-      {/* MEETING COMPLETE CARD */}
-      {isCompleted && (
-        <div style={{
-          background: 'linear-gradient(135deg, #0f172a 0%, #1e1b4b 100%)', color: '#ffffff',
-          borderRadius: '16px', padding: '24px 28px', marginBottom: '28px',
-          boxShadow: '0 8px 28px rgba(15, 23, 42, 0.3)', border: '1px solid #38bdf8'
-        }}>
-          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: '16px', borderBottom: '1px solid rgba(255,255,255,0.1)', paddingBottom: '12px' }}>
-            <div style={{ display: 'flex', alignItems: 'center', gap: '12px' }}>
-              <span style={{ fontSize: '28px' }}>✨</span>
-              <div>
-                <div style={{ fontSize: '18px', fontWeight: 850, color: '#38bdf8', letterSpacing: '-0.3px' }}>
-                  Meeting Complete
-                </div>
-                <div style={{ fontSize: '12px', color: '#94a3b8' }}>
-                  5 Tasks • 2 Decisions • 3 Risks • 12 Memory Links
-                </div>
+      {/* Live Output Intelligence Summary (Only real extracted results!) */}
+      {pr && (
+        <div
+          className="fade-up"
+          style={{
+            background: 'linear-gradient(135deg, #0f172a 0%, #1e1b4b 100%)',
+            color: '#ffffff',
+            borderRadius: '16px',
+            padding: '22px 26px',
+            border: '1px solid #38bdf8',
+            boxShadow: '0 10px 28px rgba(15,23,42,0.25)',
+          }}
+        >
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '12px', marginBottom: '14px' }}>
+            <div>
+              <div style={{ fontSize: '12px', color: '#38bdf8', fontWeight: 700, textTransform: 'uppercase' }}>
+                ✨ Intelligence Generated — {lastResult?.title}
+              </div>
+              <div style={{ fontSize: '19px', fontWeight: 800, marginTop: '2px' }}>
+                {pr.tasks.length} Action Items • {pr.decisions.length} Decisions • {pr.risks?.length || 0} Risks • Health Score {pr.health_score ?? 85}%
               </div>
             </div>
+            <button
+              onClick={onJumpToApproval}
+              style={{
+                padding: '10px 20px',
+                borderRadius: '10px',
+                background: '#10b981',
+                color: '#ffffff',
+                fontWeight: 800,
+                fontSize: '14px',
+              }}
+            >
+              Open Human Approval Portal →
+            </button>
           </div>
 
-          <div style={{ background: 'rgba(255,255,255,0.06)', borderRadius: '10px', padding: '16px 20px', marginBottom: '16px', border: '1px solid rgba(255,255,255,0.1)' }}>
-            <div style={{ fontSize: '13px', color: '#cbd5e1', lineHeight: 1.5 }}>
-              A similar discussion occurred 18 days ago in Sprint Planning #4.<br />
-              <strong>Previous Decision:</strong> <em>"Use Redis worker queue to parallelize OCR throughput."</em>
+          {pr.memory_matches && pr.memory_matches.length > 0 && (
+            <div style={{ background: 'rgba(255,255,255,0.07)', borderRadius: '10px', padding: '12px 16px', fontSize: '13px', color: '#e2e8f0' }}>
+              <strong style={{ color: '#38bdf8' }}>🧠 Organizational Memory Match ({pr.memory_matches[0].similarity_percent}%):</strong>{' '}
+              Matches <strong>{pr.memory_matches[0].meeting_title}</strong> ({pr.memory_matches[0].date}) on topics:{' '}
+              <em>{pr.memory_matches[0].shared_topics.join(', ')}</em>.
+              {pr.memory_matches[0].reusable_decision && (
+                <span> Previous Decision: &ldquo;{pr.memory_matches[0].reusable_decision}&rdquo;</span>
+              )}
             </div>
-          </div>
-
-          <div style={{ display: 'flex', gap: '12px' }}>
-            <button className="btn-primary-dark" style={{ padding: '8px 20px', fontSize: '13px', background: '#0284c7' }}>
-              View Meeting #4
-            </button>
-            <button className="btn-outline-linen" style={{ padding: '8px 20px', fontSize: '13px', background: 'rgba(255,255,255,0.1)', color: '#fff', borderColor: 'rgba(255,255,255,0.2)' }}>
-              Accept Mitigation Strategy
-            </button>
-          </div>
-        </div>
-      )}
-
-      {/* FLOATING TOAST */}
-      {showToast && (
-        <div style={{
-          position: 'fixed', bottom: '24px', right: '24px', zIndex: 9999,
-          background: '#0f172a', color: '#ffffff', border: '1px solid #38bdf8',
-          borderRadius: '14px', padding: '18px 22px', maxWidth: '360px',
-          boxShadow: '0 10px 30px rgba(0,0,0,0.35)', animation: 'slideInRight 0.4s ease'
-        }}>
-          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: '8px' }}>
-            <span style={{ fontSize: '15px', fontWeight: 800, color: '#38bdf8' }}>🧠 Organizational Memory Found</span>
-            <button onClick={() => setShowToast(false)} style={{ background: 'transparent', border: 'none', color: '#94a3b8', cursor: 'pointer', fontSize: '14px' }}>✕</button>
-          </div>
-          <div style={{ fontSize: '12px', color: '#cbd5e1', marginBottom: '12px', lineHeight: 1.4 }}>
-            This discussion matches Meeting #8, Meeting #11, and Meeting #14. Reuse previous mitigation strategy?
-          </div>
-          <div style={{ display: 'flex', gap: '8px' }}>
-            <button className="btn-primary-dark" style={{ padding: '6px 14px', fontSize: '11px', background: '#0284c7' }}>
-              View Meeting #8
-            </button>
-            <button className="btn-outline-linen" style={{ padding: '6px 14px', fontSize: '11px', background: 'rgba(255,255,255,0.1)', color: '#fff', borderColor: 'rgba(255,255,255,0.2)' }}>
-              Accept & Reuse
-            </button>
-          </div>
+          )}
         </div>
       )}
     </div>

@@ -1,308 +1,448 @@
 import React, { useState } from 'react';
-import { CrossMeetingRecap, MeetingRecord } from '../types';
+import { CrossMeetingRecap, MeetingRecord, DecisionRecord } from '../types';
+import {
+  updateDecisionStatus,
+  reuseDecision,
+  rebalanceWorkload,
+  getMeetingMarkdownUrl,
+} from '../services/api';
 
 interface CrossMeetingIntelligenceProps {
   recap: CrossMeetingRecap | null;
   meetings: MeetingRecord[];
+  decisions: DecisionRecord[];
+  onRefresh: () => Promise<void> | void;
+  onNotify: (type: 'success' | 'info' | 'warning' | 'error', title: string, detail?: string) => void;
 }
 
-export const CrossMeetingIntelligence: React.FC<CrossMeetingIntelligenceProps> = ({ recap, meetings }) => {
-  const [showChangesSummary, setShowChangesSummary] = useState<boolean>(false);
+export const CrossMeetingIntelligence: React.FC<CrossMeetingIntelligenceProps> = ({
+  recap,
+  meetings,
+  decisions,
+  onRefresh,
+  onNotify,
+}) => {
+  const [showChangesSummary, setShowChangesSummary] = useState<boolean>(true);
   const [showAllMeetings, setShowAllMeetings] = useState<boolean>(false);
-  const [decisionReused, setDecisionReused] = useState<boolean>(false);
-  const [rebalanced, setRebalanced] = useState<boolean>(false);
+  const [selectedMeeting, setSelectedMeeting] = useState<MeetingRecord | null>(null);
 
-  const repeatedBlockers = recap?.repeated_blockers || [
-    { topic: "Dashboard Performance & Page Load Speed", count: 6, severity: "High", timeline: "Week 1 ➔ Week 2 ➔ Week 3 (Active)" },
-    { topic: "OCR Receipt Accuracy & Unrecognized Fonts", count: 4, severity: "High", timeline: "Week 2 ➔ Week 3 ➔ Week 4 (Improving)" },
-    { topic: "Database Backup & Automated Recovery Failover", count: 5, severity: "Medium", timeline: "Week 1 ➔ Week 3 (Active Blocker)" }
-  ];
+  const repeatedBlockers = recap?.repeated_blockers || [];
+  const ownerStats = recap?.overdue_by_owner || [];
+  const memoryMatches = recap?.memory_matches || [];
+  const deltaBriefing = recap?.delta_briefing;
+  const nextAgenda = recap?.next_meeting_agenda || [];
+  const dna = recap?.project_dna;
+  const executionRate = recap?.execution_rate ?? 0;
+  const decisionStability = recap?.decision_stability ?? 100;
 
-  const overdueByOwner = [
-    { owner: "Emma", total: rebalanced ? 4 : 6, overdue: rebalanced ? 1 : 3, status: rebalanced ? "Balanced" : "Overloaded" },
-    { owner: "David", total: rebalanced ? 4 : 2, overdue: 0, status: "Available" },
-    { owner: "Ryan", total: 3, overdue: 1, status: "Moderate" }
-  ];
+  const handleDecisionStatusChange = async (decId: string, newStatus: string) => {
+    try {
+      await updateDecisionStatus(decId, newStatus);
+      await onRefresh();
+      onNotify('success', 'Decision Lifecycle Updated', `Status set to ${newStatus}. Stability recalculated.`);
+    } catch (err: any) {
+      onNotify('error', 'Update Failed', err?.message);
+    }
+  };
 
-  const decisionLifeCycle = [
-    { title: "Adopt FastAPI for Backend Services", status: "Implemented", date: "July 24", impact: "Response time improved by 31%" },
-    { title: "Chrome Extension Live Captions", status: "Verified", date: "July 25", impact: "Zero setup friction for end users" },
-    { title: "Deployment Target Date", status: "Decision Changed (2x)", date: "July 26", impact: "Postponed 2 days for security audit" }
-  ];
+  const handleReuseDecision = async (decId: string, title: string) => {
+    try {
+      await reuseDecision(decId);
+      await onRefresh();
+      onNotify('success', 'Decision Reused', `Logged reuse of "${title}" in Organizational Memory.`);
+    } catch (err: any) {
+      onNotify('error', 'Reuse Failed', err?.message);
+    }
+  };
 
-  const executionRate = recap?.execution_rate || 92.0;
+  const handleRebalance = async () => {
+    try {
+      const res = await rebalanceWorkload();
+      await onRefresh();
+      onNotify(res.status === 'rebalanced' ? 'success' : 'info', 'Workload Balancer', res.message);
+    } catch (err: any) {
+      onNotify('error', 'Rebalance Failed', err?.message);
+    }
+  };
+
+  const handleCopyAgenda = async () => {
+    const text = `Next Sync Auto-Generated Agenda:\n` + nextAgenda.map((a, i) => `${i + 1}. ${a}`).join('\n');
+    try {
+      await navigator.clipboard.writeText(text);
+      onNotify('success', 'Agenda Copied', 'Ready to paste into your Google Calendar invite.');
+    } catch {
+      onNotify('warning', 'Copy Failed');
+    }
+  };
+
+  const statusBadgeColor: Record<string, { bg: string; color: string }> = {
+    Proposed: { bg: 'rgba(100,116,139,0.16)', color: '#64748b' },
+    Approved: { bg: 'rgba(37,99,235,0.14)', color: '#2563eb' },
+    Implemented: { bg: 'rgba(124,58,237,0.14)', color: '#7c3aed' },
+    Verified: { bg: 'rgba(16,185,129,0.15)', color: '#059669' },
+    Changed: { bg: 'rgba(245,158,11,0.18)', color: '#d97706' },
+  };
 
   return (
-    <div className="paper-card" style={{ padding: '32px 40px', width: '100%' }}>
-      
-      {/* 1. ULTRA-COMPACT SINGLE-ROW PROJECT DNA (Vercel / Linear Style) */}
-      <div style={{ background: '#0f172a', borderRadius: '12px', padding: '12px 20px', color: '#ffffff', marginBottom: '20px', display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: '12px', fontSize: '13px', border: '1px solid rgba(255, 255, 255, 0.1)' }}>
+    <div className="paper-card fade-up" style={{ maxWidth: '1360px', margin: '0 auto' }}>
+      {/* 1. DYNAMIC PROJECT DNA BAR */}
+      <div style={{ background: '#0f172a', borderRadius: '12px', padding: '12px 18px', color: '#ffffff', marginBottom: '20px', display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: '12px', fontSize: '12.5px' }}>
         <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-          <span style={{ fontSize: '14px' }}>🧬</span>
-          <strong style={{ color: '#38bdf8', textTransform: 'uppercase', fontSize: '12px', letterSpacing: '0.6px' }}>Project DNA:</strong>
+          <span>🧬</span>
+          <strong style={{ color: '#38bdf8', textTransform: 'uppercase', letterSpacing: '0.6px' }}>Project DNA:</strong>
         </div>
-        <div>🎯 <strong>Goal:</strong> OCR Accuracy</div>
-        <div>🚀 <strong>Phase:</strong> Staging Test</div>
-        <div>🔥 <strong>Risk:</strong> Deploy Failover</div>
-        <div>👤 <strong>Lead:</strong> Emma</div>
-        <div>🛡️ <strong>Stable:</strong> Auth JWT</div>
-        <div>⏱️ <strong>Issue Age:</strong> 18 Days</div>
-        <div style={{ background: 'rgba(56, 189, 248, 0.15)', color: '#38bdf8', padding: '3px 10px', borderRadius: '100px', fontWeight: 700, border: '1px solid #38bdf8' }}>
-          📊 Memory Coverage: 15 Meetings Indexed (127 Linked Entities)
+        <div>🎯 <strong>Latest:</strong> {dna?.focus || meetings[0]?.title || 'Active Sprint'}</div>
+        <div>🔥 <strong>Top Risk:</strong> {dna?.top_risk || 'None'}</div>
+        <div>👤 <strong>Heaviest Load:</strong> {dna?.heaviest_owner || 'Balanced'}</div>
+        <div>⚖️ <strong>Stability:</strong> {decisionStability}%</div>
+        <div style={{ background: 'rgba(56, 189, 248, 0.16)', color: '#7dd3fc', padding: '3px 10px', borderRadius: '100px', fontWeight: 700, border: '1px solid rgba(56,189,248,0.4)' }}>
+          📊 {dna?.meetings_indexed ?? meetings.length} Meetings Indexed ({dna?.linked_entities ?? 0} Linked Entities)
         </div>
       </div>
 
-      {/* 2. HIGH-VISIBILITY AI MEMORY RECALL & KNOWLEDGE REUSE (Top Priority Placement) */}
-      <div style={{ background: '#f0f9ff', border: '1px solid #7dd3fc', borderRadius: '14px', padding: '20px 24px', marginBottom: '24px' }}>
-        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '10px' }}>
-          <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-            <span style={{ fontSize: '18px' }}>⚡</span>
-            <h4 style={{ fontSize: '15px', fontWeight: 800, color: '#0369a1', margin: 0, textTransform: 'uppercase', letterSpacing: '0.5px' }}>
-              AI Memory Recall & Knowledge Reuse
+      {/* 2. REAL SEMANTIC MEMORY RECALL & KNOWLEDGE REUSE */}
+      {memoryMatches.length > 0 && (
+        <div style={{ background: 'rgba(2, 132, 199, 0.08)', border: '1px solid rgba(56, 189, 248, 0.45)', borderRadius: '14px', padding: '18px 22px', marginBottom: '22px' }}>
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '12px', flexWrap: 'wrap', gap: '8px' }}>
+            <h4 style={{ fontSize: '14px', fontWeight: 800, color: '#0284c7', margin: 0, textTransform: 'uppercase', letterSpacing: '0.5px' }}>
+              ⚡ Live Cross-Meeting Semantic Recall & Decision Reuse
             </h4>
-          </div>
-          <span style={{ fontSize: '11px', background: '#e0f2fe', color: '#0369a1', padding: '3px 10px', borderRadius: '100px', fontWeight: 700 }}>
-            Semantic Embedding Match
-          </span>
-        </div>
-
-        <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '14px' }}>
-          {/* Recall Card */}
-          <div style={{ background: '#ffffff', border: '1px solid #bae6fd', padding: '14px 16px', borderRadius: '10px' }}>
-            <div style={{ fontSize: '12px', fontWeight: 700, color: '#0284c7', marginBottom: '4px' }}>
-              🔍 Contextual Memory Recall:
-            </div>
-            <div style={{ fontSize: '13px', color: '#0c4a6e', fontWeight: 600 }}>
-              Current Discussion: <strong>OCR Receipt Accuracy</strong> ➔ Linked Meetings: <strong>Meeting #2, #5, #9</strong>
-            </div>
+            <span style={{ fontSize: '11px', background: 'rgba(2,132,199,0.14)', color: '#0284c7', padding: '3px 10px', borderRadius: '100px', fontWeight: 700 }}>
+              Token Similarity Engine
+            </span>
           </div>
 
-          {/* Knowledge Reuse Card with Priority 9 Memory Match Scores */}
-          <div style={{ background: '#ffffff', border: '1px solid #bae6fd', padding: '14px 16px', borderRadius: '10px', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-            <div>
-              <div style={{ fontSize: '12px', fontWeight: 800, color: '#0284c7', marginBottom: '4px', display: 'flex', alignItems: 'center', gap: '8px' }}>
-                <span>💡 Enterprise Knowledge Reuse Alert:</span>
-                <span style={{ background: '#dbeafe', color: '#1e40af', padding: '2px 8px', borderRadius: '4px', fontSize: '11px', fontWeight: 800 }}>
-                  94% Match (Meeting #4)
-                </span>
-                <span style={{ background: '#f3e8ff', color: '#6b21a8', padding: '2px 8px', borderRadius: '4px', fontSize: '11px', fontWeight: 800 }}>
-                  Decision Reused 3 Times
-                </span>
+          <div style={{ display: 'grid', gridTemplateColumns: `repeat(${Math.min(memoryMatches.length, 2)}, 1fr)`, gap: '14px' }}>
+            {memoryMatches.slice(0, 2).map((mm) => (
+              <div key={mm.meeting_id} style={{ background: 'var(--color-paper-white)', border: '1px solid var(--color-soft-linen)', padding: '14px 16px', borderRadius: '11px', display: 'flex', flexDirection: 'column', justifyContent: 'space-between', gap: '10px' }}>
+                <div>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap', marginBottom: '6px' }}>
+                    <span style={{ background: '#2563eb', color: '#fff', padding: '2px 8px', borderRadius: '5px', fontSize: '11px', fontWeight: 800 }}>
+                      {mm.similarity_percent}% Match
+                    </span>
+                    <strong style={{ fontSize: '14px', color: 'var(--color-ink-black)' }}>{mm.meeting_title}</strong>
+                    <span style={{ fontSize: '11px', color: 'var(--color-stone)' }}>({mm.date})</span>
+                  </div>
+                  <div style={{ fontSize: '12px', color: 'var(--color-stone)', marginBottom: '6px' }}>
+                    Shared topics: <strong>{mm.shared_topics.join(', ')}</strong>
+                  </div>
+                  {mm.reusable_decision && (
+                    <div style={{ fontSize: '12.5px', color: 'var(--color-ink-black)', background: 'var(--color-surface-subtle)', padding: '8px 10px', borderRadius: '7px', border: '1px solid var(--color-soft-linen)' }}>
+                      💡 Reusable Decision: <em>&ldquo;{mm.reusable_decision}&rdquo;</em>
+                    </div>
+                  )}
+                </div>
+
+                <div style={{ display: 'flex', gap: '8px', justifyContent: 'flex-end' }}>
+                  <button
+                    onClick={() => {
+                      const found = meetings.find((m) => m.id === mm.meeting_id);
+                      if (found) setSelectedMeeting(found);
+                    }}
+                    className="btn-outline-linen"
+                    style={{ fontSize: '12px', padding: '6px 12px' }}
+                  >
+                    Inspect Meeting
+                  </button>
+                  {mm.reusable_decision_id && mm.reusable_decision && (
+                    <button
+                      onClick={() => handleReuseDecision(mm.reusable_decision_id!, mm.reusable_decision!)}
+                      style={{ padding: '6px 12px', borderRadius: '7px', background: '#0284c7', color: '#fff', fontSize: '12px', fontWeight: 700 }}
+                    >
+                      ✓ Reuse Decision ({mm.reused_count || 0}x)
+                    </button>
+                  )}
+                </div>
               </div>
-              <div style={{ fontSize: '13px', color: '#0c4a6e', fontWeight: 600 }}>
-                Decision "Migrate Redis Caching Layer" was approved in Meeting #4 (94% match) and reused 3 times!
-              </div>
-            </div>
-            <button
-              onClick={() => {
-                setDecisionReused(true);
-                alert("Reused decision from Meeting #4 (94% confidence match)! Saved 45 minutes of team discussion.");
-              }}
-              style={{
-                padding: '8px 14px', borderRadius: '6px', fontSize: '12px', fontWeight: 800, border: 'none', cursor: 'pointer',
-                background: decisionReused ? '#22c55e' : '#0284c7', color: '#ffffff', whiteSpace: 'nowrap', boxShadow: '0 2px 6px rgba(2,132,199,0.3)'
-              }}
-            >
-              {decisionReused ? '✓ Reused (3x)' : 'Accept Suggestion (94% Match)'}
-            </button>
-          </div>
-        </div>
-      </div>
-
-      {/* 3. WHAT CHANGED SINCE LAST MEETING & AI ASSISTANT BUTTON */}
-      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '24px', flexWrap: 'wrap', gap: '12px' }}>
-        <div>
-          <h3 className="heading-md" style={{ fontSize: '22px', margin: 0 }}>Cross-Meeting Intelligence & Velocity</h3>
-          <p style={{ fontSize: '14px', color: 'var(--color-stone)', margin: '2px 0 0 0' }}>
-            Tracks decision lifecycles, recurring blockers, and team capacity across sprint sessions.
-          </p>
-        </div>
-
-        <button
-          onClick={() => setShowChangesSummary(!showChangesSummary)}
-          className="btn-outline-linen"
-          style={{ padding: '8px 16px', borderRadius: '100px', fontSize: '13px', fontWeight: 700 }}
-        >
-          📅 {showChangesSummary ? 'Hide Delta Briefing' : 'What Changed Since Last Meeting?'}
-        </button>
-      </div>
-
-      {showChangesSummary && (
-        <div style={{ background: '#f8fafc', border: '1px solid #cbd5e1', borderRadius: '12px', padding: '16px 20px', marginBottom: '24px' }}>
-          <div style={{ fontSize: '13px', fontWeight: 700, color: '#334155', marginBottom: '8px' }}>
-            📌 Delta Briefing (Since Meeting July 20):
-          </div>
-          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(4, 1fr)', gap: '10px', fontSize: '12px', color: '#475569', fontWeight: 600 }}>
-            <div style={{ background: '#ffffff', padding: '8px 12px', borderRadius: '6px', border: '1px solid #e2e8f0' }}>✅ 2 Blockers Resolved (Auth & DB)</div>
-            <div style={{ background: '#ffffff', padding: '8px 12px', borderRadius: '6px', border: '1px solid #e2e8f0' }}>⚠️ 1 New Blocker (OCR PDF Memory)</div>
-            <div style={{ background: '#ffffff', padding: '8px 12px', borderRadius: '6px', border: '1px solid #e2e8f0' }}>📈 OCR Accuracy: 88% ➔ 96%</div>
-            <div style={{ background: '#ffffff', padding: '8px 12px', borderRadius: '6px', border: '1px solid #e2e8f0' }}>📅 Deploy Postponed 2 Days</div>
+            ))}
           </div>
         </div>
       )}
 
-      {/* 4. EVIDENCE-BASED AI EXECUTIVE INSIGHT CARD */}
-      <div style={{ background: '#fefce8', border: '1px solid #fef08a', borderRadius: '14px', padding: '20px 24px', marginBottom: '28px' }}>
-        <div style={{ display: 'flex', alignItems: 'center', gap: '8px', marginBottom: '8px' }}>
-          <span style={{ fontSize: '18px' }}>🤖</span>
-          <h4 style={{ fontSize: '14px', fontWeight: 800, color: '#854d0e', margin: 0, textTransform: 'uppercase', letterSpacing: '0.5px' }}>
-            AI Executive Insight
-          </h4>
-        </div>
-        <p style={{ fontSize: '14px', color: '#713f12', lineHeight: 1.6, margin: 0, fontWeight: 600 }}>
-          "Database Recovery has appeared in 5 of the last 7 meetings and has delayed deployment three consecutive times. Resolving this issue is likely to unblock 4 downstream tasks. Recommend prioritizing Database Failover recovery before introducing new OCR features."
-        </p>
-      </div>
-
-      {/* 5. EXECUTIVE MEMORY DASHBOARD (Decision Stability 82% & Execution Rate 92%) */}
-      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(4, 1fr)', gap: '14px', marginBottom: '28px' }}>
-        <div style={{ background: '#ffffff', border: '1px solid var(--color-soft-linen)', padding: '16px 20px', borderRadius: '12px', boxShadow: 'var(--shadow-subtle)' }}>
-          <div style={{ fontSize: '11px', color: 'var(--color-stone)', fontWeight: 600 }}>🎯 Decision Stability</div>
-          <div style={{ fontSize: '24px', fontWeight: 800, color: '#0284c7', marginTop: '2px' }}>82%</div>
-          <div style={{ fontSize: '11px', color: '#64748b', marginTop: '2px' }}>15 unchanged • 3 modified</div>
+      {/* 3. HEADER & DELTA BRIEFING TOGGLE */}
+      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '16px', flexWrap: 'wrap', gap: '12px' }}>
+        <div>
+          <h3 className="heading-md" style={{ fontSize: '22px', margin: 0 }}>Cross-Meeting Memory & Decision Lifecycle</h3>
+          <p style={{ fontSize: '13.5px', color: 'var(--color-stone)', margin: '2px 0 0 0' }}>
+            {recap?.status_recap_text || 'Organizational memory synced directly from SQLite.'}
+          </p>
         </div>
 
-        <div style={{ background: '#ffffff', border: '1px solid var(--color-soft-linen)', padding: '16px 20px', borderRadius: '12px', boxShadow: 'var(--shadow-subtle)' }}>
-          <div style={{ fontSize: '11px', color: 'var(--color-stone)', fontWeight: 600 }}>📈 Execution Rate</div>
-          <div style={{ fontSize: '24px', fontWeight: 800, color: '#166534', marginTop: '2px' }}>{executionRate}%</div>
-          <div style={{ fontSize: '11px', color: '#15803d', marginTop: '2px' }}>12 completed / 13 created</div>
-        </div>
-
-        <div style={{ background: '#ffffff', border: '1px solid var(--color-soft-linen)', padding: '16px 20px', borderRadius: '12px', boxShadow: 'var(--shadow-subtle)' }}>
-          <div style={{ fontSize: '11px', color: 'var(--color-stone)', fontWeight: 600 }}>⚠️ Recurring Blockers</div>
-          <div style={{ fontSize: '24px', fontWeight: 800, color: '#dc2626', marginTop: '2px' }}>3 Active</div>
-          <div style={{ fontSize: '11px', color: '#b91c1c', marginTop: '2px' }}>OCR, Caching, DB Failover</div>
-        </div>
-
-        <div style={{ background: '#ffffff', border: '1px solid var(--color-soft-linen)', padding: '16px 20px', borderRadius: '12px', boxShadow: 'var(--shadow-subtle)' }}>
-          <div style={{ fontSize: '11px', color: 'var(--color-stone)', fontWeight: 600 }}>⏱️ Longest Open Blocker</div>
-          <div style={{ fontSize: '24px', fontWeight: 800, color: '#d97706', marginTop: '2px' }}>18 Days</div>
-          <div style={{ fontSize: '11px', color: '#b45309', marginTop: '2px' }}>PDF Memory Spikes</div>
-        </div>
-      </div>
-
-      {/* 6. PROJECT EVOLUTION ROADMAP TIMELINE */}
-      <div style={{ marginBottom: '28px', background: 'var(--color-warm-parchment)', border: '1px solid var(--color-soft-linen)', borderRadius: '14px', padding: '20px 24px' }}>
-        <h4 style={{ fontSize: '13px', fontWeight: 700, color: 'var(--color-stone)', textTransform: 'uppercase', letterSpacing: '0.5px', marginBottom: '14px' }}>
-          🗺️ Project Evolution Timeline Across Meetings
-        </h4>
-        <div style={{ display: 'flex', gap: '10px', alignItems: 'center', overflowX: 'auto', paddingBottom: '4px' }}>
-          {[
-            { step: 'Meeting 1', topic: 'Architecture & Stack', status: 'Completed' },
-            { step: 'Meeting 2', topic: 'Database & Auth Schema', status: 'Completed' },
-            { step: 'Meeting 3', topic: 'OCR Model Fine-Tuning', status: 'In Progress' },
-            { step: 'Meeting 4', topic: '10k Load Testing', status: 'Pending' },
-            { step: 'Meeting 5', topic: 'Client Demonstration', status: 'Upcoming' }
-          ].map((item, idx) => (
-            <React.Fragment key={idx}>
-              <div style={{ background: '#ffffff', border: '1px solid var(--color-soft-linen)', borderRadius: '8px', padding: '10px 14px', minWidth: '170px' }}>
-                <div style={{ fontSize: '11px', fontWeight: 800, color: '#0284c7', textTransform: 'uppercase' }}>{item.step}</div>
-                <div style={{ fontSize: '13px', fontWeight: 700, color: '#171717', margin: '2px 0' }}>{item.topic}</div>
-                <div style={{ fontSize: '11px', color: item.status === 'Completed' ? '#166534' : item.status === 'In Progress' ? '#92400e' : '#64748b', fontWeight: 600 }}>
-                  ● {item.status}
-                </div>
-              </div>
-              {idx < 4 && <div style={{ fontSize: '16px', color: '#94a3b8' }}>➔</div>}
-            </React.Fragment>
-          ))}
-        </div>
-      </div>
-
-      {/* 7. RECURRING BLOCKERS & OWNER INTELLIGENCE WITH AI RECOMMENDATIONS */}
-      <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '20px', marginBottom: '28px' }}>
-        
-        {/* Recurring Blockers */}
-        <div style={{ background: '#fef2f2', border: '1px solid #fecaca', borderRadius: '14px', padding: '20px' }}>
-          <div style={{ fontSize: '13px', fontWeight: 700, color: '#991b1b', textTransform: 'uppercase', letterSpacing: '0.5px', marginBottom: '12px' }}>
-            ⚠️ Recurring Blockers Lifecycle
-          </div>
-          <div style={{ display: 'flex', flexDirection: 'column', gap: '10px' }}>
-            {repeatedBlockers.map((b, idx) => (
-              <div key={idx} style={{ background: '#ffffff', border: '1px solid #fee2e2', borderRadius: '8px', padding: '10px 14px' }}>
-                <div style={{ fontSize: '14px', fontWeight: 700, color: '#7f1d1d' }}>{b.topic}</div>
-                <div style={{ fontSize: '12px', color: '#b91c1c', marginTop: '3px', fontWeight: 600 }}>
-                  Mentioned: <strong>{b.count} meetings</strong> • Timeline: <span>{b.timeline}</span>
-                </div>
-              </div>
-            ))}
-          </div>
-        </div>
-
-        {/* Owner Intelligence with AI Action */}
-        <div style={{ background: '#fffbe8', border: '1px solid #fde68a', borderRadius: '14px', padding: '20px' }}>
-          <div style={{ fontSize: '13px', fontWeight: 700, color: '#92400e', textTransform: 'uppercase', letterSpacing: '0.5px', marginBottom: '12px' }}>
-            👤 Owner Intelligence & Workload AI
-          </div>
-          <div style={{ display: 'flex', flexDirection: 'column', gap: '10px' }}>
-            {overdueByOwner.map((o, idx) => (
-              <div key={idx} style={{ background: '#ffffff', border: '1px solid #fef08a', borderRadius: '8px', padding: '10px 14px', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                <div>
-                  <div style={{ fontSize: '14px', fontWeight: 700, color: '#78350f' }}>{o.owner} ({o.total} tasks)</div>
-                  <div style={{ fontSize: '12px', color: o.overdue > 0 ? '#dc2626' : '#166534', fontWeight: 600 }}>
-                    {o.overdue > 0 ? `⚠️ ${o.overdue} overdue (${o.status})` : '🟢 Available Capacity'}
-                  </div>
-                </div>
-                {o.owner === 'Emma' && !rebalanced && (
-                  <button
-                    onClick={() => {
-                      setRebalanced(true);
-                      alert("Rebalanced workload! Reassigned 2 tasks from Emma to David.");
-                    }}
-                    style={{ padding: '6px 10px', borderRadius: '6px', background: '#dc2626', color: '#ffffff', border: 'none', fontSize: '11px', fontWeight: 700, cursor: 'pointer' }}
-                  >
-                    Accept Suggestion
-                  </button>
-                )}
-              </div>
-            ))}
-          </div>
-        </div>
-      </div>
-
-      {/* 8. RECENT MEETINGS (TOP 3 DEFAULT + COLLAPSIBLE "VIEW ALL MEETINGS") */}
-      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '16px' }}>
-        <h3 className="heading-md" style={{ fontSize: '20px', margin: 0 }}>
-          Recent Meeting Records ({meetings.length})
-        </h3>
-        <button
-          onClick={() => setShowAllMeetings(!showAllMeetings)}
-          className="btn-outline-linen"
-          style={{ padding: '6px 14px', borderRadius: '100px', fontSize: '13px', fontWeight: 700, color: '#0284c7' }}
-        >
-          {showAllMeetings ? '▲ Show Recent 3 Meetings' : `▼ View All Meetings (${meetings.length})`}
+        <button onClick={() => setShowChangesSummary((s) => !s)} className="btn-outline-linen" style={{ borderRadius: '100px' }}>
+          📅 {showChangesSummary ? 'Hide Delta Briefing' : 'What Changed Since Last Meeting?'}
         </button>
       </div>
 
-      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, 1fr)', gap: '16px' }}>
-        {(showAllMeetings ? meetings : meetings.slice(0, 3)).map((m, idx) => (
-          <div key={m.id || idx} style={{ background: '#ffffff', border: '1px solid var(--color-soft-linen)', borderRadius: '12px', padding: '18px', boxShadow: 'var(--shadow-subtle)' }}>
-            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '6px' }}>
-              <div style={{ fontSize: '15px', fontWeight: 800, color: 'var(--color-ink-black)' }}>{m.title}</div>
-              <div style={{ fontSize: '11px', color: '#64748b', fontWeight: 600 }}>📅 {m.date}</div>
-            </div>
+      {/* Real Delta Briefing */}
+      {showChangesSummary && deltaBriefing && (
+        <div style={{ background: 'var(--color-surface-subtle)', border: '1px solid var(--color-soft-linen)', borderRadius: '12px', padding: '14px 18px', marginBottom: '20px' }}>
+          <div style={{ fontSize: '12.5px', fontWeight: 800, color: 'var(--color-ink-black)', marginBottom: '10px' }}>
+            📌 Delta Briefing: {deltaBriefing.from_meeting} ➔ {deltaBriefing.to_meeting}
+          </div>
+          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))', gap: '10px' }}>
+            {(deltaBriefing.items || []).map((item, idx) => (
+              <div key={idx} style={{ background: 'var(--color-paper-white)', padding: '9px 12px', borderRadius: '8px', border: '1px solid var(--color-soft-linen)', fontSize: '12.5px', color: 'var(--color-ink-black)', fontWeight: 600 }}>
+                {item}
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
 
-            <div style={{ display: 'flex', gap: '8px', fontSize: '11px', color: '#475569', marginBottom: '10px', fontWeight: 600 }}>
-              <span>👥 6 Participants</span> • <span>⏱️ 48m</span> • <span style={{ color: '#0284c7', fontWeight: 700 }}>🧠 Score: 91%</span>
-            </div>
+      {/* 4. REAL KPI CARDS */}
+      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(4, 1fr)', gap: '14px', marginBottom: '22px' }}>
+        <div style={{ background: 'var(--color-surface-subtle)', border: '1px solid var(--color-soft-linen)', padding: '16px 18px', borderRadius: '12px' }}>
+          <div style={{ fontSize: '11px', color: 'var(--color-stone)', fontWeight: 700 }}>⚖️ Decision Stability</div>
+          <div style={{ fontSize: '26px', fontWeight: 900, color: '#2563eb' }}>{decisionStability}%</div>
+          <div style={{ fontSize: '11.5px', color: 'var(--color-stone)' }}>
+            {decisions.filter((d) => d.status !== 'Changed').length} stable • {decisions.filter((d) => d.status === 'Changed').length} changed
+          </div>
+        </div>
+        <div style={{ background: 'var(--color-surface-subtle)', border: '1px solid var(--color-soft-linen)', padding: '16px 18px', borderRadius: '12px' }}>
+          <div style={{ fontSize: '11px', color: 'var(--color-stone)', fontWeight: 700 }}>📈 Execution Completion</div>
+          <div style={{ fontSize: '26px', fontWeight: 900, color: '#059669' }}>{executionRate}%</div>
+          <div style={{ fontSize: '11.5px', color: 'var(--color-stone)' }}>
+            {recap?.completed_count ?? 0} completed / {recap?.total_previous_tasks ?? 0} total tasks
+          </div>
+        </div>
+        <div style={{ background: 'var(--color-surface-subtle)', border: '1px solid var(--color-soft-linen)', padding: '16px 18px', borderRadius: '12px' }}>
+          <div style={{ fontSize: '11px', color: 'var(--color-stone)', fontWeight: 700 }}>⚠️ Recurring Risks</div>
+          <div style={{ fontSize: '26px', fontWeight: 900, color: '#dc2626' }}>{repeatedBlockers.length}</div>
+          <div style={{ fontSize: '11.5px', color: 'var(--color-stone)' }}>
+            {recap?.blocked_count ?? 0} blocked task(s) active
+          </div>
+        </div>
+        <div style={{ background: 'var(--color-surface-subtle)', border: '1px solid var(--color-soft-linen)', padding: '16px 18px', borderRadius: '12px' }}>
+          <div style={{ fontSize: '11px', color: 'var(--color-stone)', fontWeight: 700 }}>🔥 Overdue Items</div>
+          <div style={{ fontSize: '26px', fontWeight: 900, color: '#d97706' }}>{recap?.overdue_count ?? 0}</div>
+          <div style={{ fontSize: '11.5px', color: 'var(--color-stone)' }}>Across {meetings.length} indexed meetings</div>
+        </div>
+      </div>
 
-            <p style={{ fontSize: '12px', color: '#334155', marginBottom: '12px', lineHeight: 1.45 }}>
-              {m.summary.length > 90 ? m.summary.substring(0, 87) + '...' : m.summary}
+      {/* 5. INTERACTIVE DECISION LIFECYCLE + NEXT MEETING AUTO-AGENDA */}
+      <div style={{ display: 'grid', gridTemplateColumns: '1.35fr 1fr', gap: '18px', marginBottom: '22px' }}>
+        {/* Decision Lifecycle Tracker */}
+        <div style={{ background: 'var(--color-surface-subtle)', border: '1px solid var(--color-soft-linen)', borderRadius: '14px', padding: '18px' }}>
+          <div style={{ fontSize: '12.5px', fontWeight: 800, color: 'var(--color-ink-black)', textTransform: 'uppercase', marginBottom: '12px' }}>
+            ⚖️ Decision Lifecycle Registry ({decisions.length})
+          </div>
+          <div style={{ display: 'flex', flexDirection: 'column', gap: '9px', maxHeight: '290px', overflowY: 'auto' }}>
+            {decisions.map((d) => {
+              const badge = statusBadgeColor[d.status] || statusBadgeColor.Approved;
+              return (
+                <div key={d.id} style={{ background: 'var(--color-paper-white)', border: '1px solid var(--color-soft-linen)', borderRadius: '10px', padding: '11px 13px', display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '10px' }}>
+                  <div style={{ flex: 1 }}>
+                    <div style={{ fontSize: '13.5px', fontWeight: 700, color: 'var(--color-ink-black)' }}>{d.title}</div>
+                    <div style={{ fontSize: '11.5px', color: 'var(--color-stone)', marginTop: '2px' }}>
+                      {d.meeting_title} ({d.created_at}) • Reused {d.reused_count}x • {d.impact}
+                    </div>
+                  </div>
+                  <select
+                    value={d.status}
+                    onChange={(e) => handleDecisionStatusChange(d.id, e.target.value)}
+                    style={{
+                      padding: '4px 8px',
+                      borderRadius: '7px',
+                      fontSize: '11.5px',
+                      fontWeight: 700,
+                      background: badge.bg,
+                      color: badge.color,
+                      border: '1px solid var(--color-soft-linen)',
+                    }}
+                  >
+                    {['Proposed', 'Approved', 'Implemented', 'Verified', 'Changed'].map((st) => (
+                      <option key={st} value={st}>{st}</option>
+                    ))}
+                  </select>
+                </div>
+              );
+            })}
+          </div>
+        </div>
+
+        {/* Auto-Generated Next Meeting Agenda */}
+        <div style={{ background: 'rgba(37, 99, 235, 0.06)', border: '1px solid rgba(37, 99, 235, 0.3)', borderRadius: '14px', padding: '18px', display: 'flex', flexDirection: 'column', justifyContent: 'space-between' }}>
+          <div>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '10px' }}>
+              <div style={{ fontSize: '12.5px', fontWeight: 800, color: '#2563eb', textTransform: 'uppercase' }}>
+                📝 AI Next Sync Agenda
+              </div>
+              <button onClick={handleCopyAgenda} className="btn-outline-linen" style={{ padding: '4px 10px', fontSize: '11.5px' }}>
+                📋 Copy Agenda
+              </button>
+            </div>
+            <p style={{ fontSize: '12px', color: 'var(--color-stone)', marginBottom: '12px' }}>
+              Automatically synthesized from blocked deliverables, imminent deadlines, recurring risks & unanswered questions:
             </p>
+            <ol style={{ paddingLeft: '18px', fontSize: '13px', color: 'var(--color-ink-black)', lineHeight: 1.65 }}>
+              {nextAgenda.map((item, idx) => (
+                <li key={idx} style={{ marginBottom: '5px', fontWeight: 500 }}>{item}</li>
+              ))}
+            </ol>
+          </div>
+          {recap?.ai_insights && recap.ai_insights.length > 0 && (
+            <div style={{ marginTop: '12px', background: 'var(--color-paper-white)', border: '1px solid var(--color-soft-linen)', borderRadius: '9px', padding: '10px 12px', fontSize: '12px', color: 'var(--color-ink-black)' }}>
+              <strong>🤖 Chief of Staff Insight:</strong> {recap.ai_insights[0]}
+            </div>
+          )}
+        </div>
+      </div>
 
+      {/* 6. RECURRING BLOCKERS & OWNER WORKLOAD */}
+      <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '18px', marginBottom: '24px' }}>
+        <div style={{ background: 'rgba(239,68,68,0.06)', border: '1px solid rgba(239,68,68,0.28)', borderRadius: '14px', padding: '18px' }}>
+          <div style={{ fontSize: '12.5px', fontWeight: 800, color: '#dc2626', textTransform: 'uppercase', marginBottom: '10px' }}>
+            ⚠️ Recurring Blockers Mined Across Meetings
+          </div>
+          <div style={{ display: 'flex', flexDirection: 'column', gap: '9px' }}>
+            {repeatedBlockers.length === 0 ? (
+              <div style={{ fontSize: '13px', color: 'var(--color-stone)' }}>Zero recurring blockers detected.</div>
+            ) : (
+              repeatedBlockers.map((b, idx) => (
+                <div key={idx} style={{ background: 'var(--color-paper-white)', border: '1px solid var(--color-soft-linen)', borderRadius: '9px', padding: '10px 13px' }}>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '8px' }}>
+                    <span style={{ fontSize: '13.5px', fontWeight: 700, color: 'var(--color-ink-black)' }}>{b.topic}</span>
+                    <span style={{ fontSize: '11px', fontWeight: 800, color: b.severity === 'High' ? '#dc2626' : '#d97706', background: b.severity === 'High' ? 'rgba(239,68,68,0.14)' : 'rgba(245,158,11,0.15)', padding: '2px 8px', borderRadius: '100px' }}>
+                      {b.count}x • {b.severity}
+                    </span>
+                  </div>
+                  {b.timeline && (
+                    <div style={{ fontSize: '11.5px', color: 'var(--color-stone)', marginTop: '4px' }}>
+                      Timeline: {b.timeline}
+                    </div>
+                  )}
+                </div>
+              ))
+            )}
+          </div>
+        </div>
+
+        <div style={{ background: 'rgba(245,158,11,0.07)', border: '1px solid rgba(245,158,11,0.32)', borderRadius: '14px', padding: '18px' }}>
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '10px' }}>
+            <div style={{ fontSize: '12.5px', fontWeight: 800, color: '#d97706', textTransform: 'uppercase' }}>
+              👤 Owner Workload & Risk Intelligence
+            </div>
+            {ownerStats.some((o) => o.capacity_percent > 100) && (
+              <button onClick={handleRebalance} style={{ padding: '4px 10px', borderRadius: '6px', background: '#dc2626', color: '#fff', fontSize: '11px', fontWeight: 700 }}>
+                ⚡ Auto-Rebalance
+              </button>
+            )}
+          </div>
+          <div style={{ display: 'flex', flexDirection: 'column', gap: '9px' }}>
+            {ownerStats.map((o) => (
+              <div key={o.owner} style={{ background: 'var(--color-paper-white)', border: '1px solid var(--color-soft-linen)', borderRadius: '9px', padding: '10px 13px', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                <div>
+                  <div style={{ fontSize: '13.5px', fontWeight: 700, color: 'var(--color-ink-black)' }}>
+                    {o.owner} ({o.open} open / {o.total} total)
+                  </div>
+                  <div style={{ fontSize: '11.5px', color: o.capacity_percent > 100 ? '#dc2626' : '#059669', fontWeight: 600 }}>
+                    {o.estimated_hours}h / {o.available_hours}h ({o.capacity_percent}%) • {o.overdue > 0 ? `${o.overdue} overdue` : o.status}
+                  </div>
+                </div>
+                <span style={{ fontSize: '11px', fontWeight: 800, padding: '3px 9px', borderRadius: '100px', background: o.capacity_percent > 100 ? 'rgba(239,68,68,0.14)' : 'rgba(16,185,129,0.14)', color: o.capacity_percent > 100 ? '#dc2626' : '#059669' }}>
+                  {o.status}
+                </span>
+              </div>
+            ))}
+          </div>
+        </div>
+      </div>
+
+      {/* 7. CLICKABLE MEETING ARCHIVE */}
+      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '14px' }}>
+        <h3 className="heading-md" style={{ fontSize: '19px', margin: 0 }}>
+          Indexed Meeting Archive ({meetings.length})
+        </h3>
+        {meetings.length > 3 && (
+          <button onClick={() => setShowAllMeetings((s) => !s)} className="btn-outline-linen" style={{ borderRadius: '100px' }}>
+            {showAllMeetings ? '▲ Show Recent 3' : `▼ View All ${meetings.length} Meetings`}
+          </button>
+        )}
+      </div>
+
+      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, 1fr)', gap: '14px' }}>
+        {(showAllMeetings ? meetings : meetings.slice(0, 3)).map((m) => (
+          <div
+            key={m.id}
+            onClick={() => setSelectedMeeting(m)}
+            className="task-card-hover"
+            style={{ background: 'var(--color-surface-subtle)', border: '1px solid var(--color-soft-linen)', borderRadius: '12px', padding: '16px', cursor: 'pointer' }}
+          >
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: '8px', marginBottom: '6px' }}>
+              <div style={{ fontSize: '14.5px', fontWeight: 800, color: 'var(--color-ink-black)' }}>{m.title}</div>
+              <span style={{ fontSize: '11px', color: 'var(--color-stone)', whiteSpace: 'nowrap' }}>{m.date}</span>
+            </div>
+            <div style={{ display: 'flex', gap: '8px', fontSize: '11px', color: 'var(--color-stone)', marginBottom: '8px', fontWeight: 600 }}>
+              <span>👥 {m.speakers?.length || 0}</span> • <span>⏱ {m.duration_minutes || 20}m</span> •{' '}
+              <span style={{ color: '#059669', fontWeight: 700 }}>Health: {m.health_score ?? 82}%</span>
+            </div>
+            <p style={{ fontSize: '12.5px', color: 'var(--color-stone)', lineHeight: 1.45, marginBottom: '10px' }}>
+              {m.summary.length > 105 ? m.summary.slice(0, 102) + '...' : m.summary}
+            </p>
             <div style={{ display: 'flex', gap: '6px', flexWrap: 'wrap' }}>
-              <span style={{ background: '#dbeafe', color: '#1e40af', padding: '2px 6px', borderRadius: '4px', fontSize: '10px', fontWeight: 700 }}>
-                Tasks: {m.decisions.length * 2 + 1}
+              <span style={{ background: 'rgba(37,99,235,0.12)', color: '#2563eb', padding: '2px 7px', borderRadius: '4px', fontSize: '10.5px', fontWeight: 700 }}>
+                {m.decisions?.length || 0} Decisions
               </span>
-              <span style={{ background: '#fef3c7', color: '#92400e', padding: '2px 6px', borderRadius: '4px', fontSize: '10px', fontWeight: 700 }}>
-                Decisions: {m.decisions.length}
+              <span style={{ background: 'rgba(245,158,11,0.14)', color: '#d97706', padding: '2px 7px', borderRadius: '4px', fontSize: '10.5px', fontWeight: 700 }}>
+                {m.risks?.length || 0} Risks
               </span>
-              <span style={{ background: '#f3f4f6', color: '#374151', padding: '2px 6px', borderRadius: '4px', fontSize: '10px', fontWeight: 700 }}>
-                Topics: OCR, Deploy
+              <span style={{ marginLeft: 'auto', fontSize: '11px', color: '#2563eb', fontWeight: 700 }}>
+                Inspect →
               </span>
             </div>
           </div>
         ))}
       </div>
+
+      {/* MEETING DETAIL MODAL */}
+      {selectedMeeting && (
+        <div style={{ position: 'fixed', inset: 0, background: 'rgba(15, 23, 42, 0.6)', backdropFilter: 'blur(4px)', display: 'flex', alignItems: 'center', justifyContent: 'center', zIndex: 3500, padding: '20px' }}>
+          <div className="paper-card" style={{ maxWidth: '760px', maxHeight: '86vh', overflowY: 'auto', padding: '26px' }}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: '12px', marginBottom: '14px', borderBottom: '1px solid var(--color-soft-linen)', paddingBottom: '12px' }}>
+              <div>
+                <div style={{ fontSize: '11.5px', color: '#2563eb', fontWeight: 700 }}>
+                  {selectedMeeting.date} • Health {selectedMeeting.health_score ?? 82}% • Tone: {selectedMeeting.sentiment_label || 'Constructive'}
+                </div>
+                <h3 className="heading-md" style={{ fontSize: '21px', marginTop: '3px' }}>{selectedMeeting.title}</h3>
+              </div>
+              <div style={{ display: 'flex', gap: '8px' }}>
+                <a href={getMeetingMarkdownUrl(selectedMeeting.id)} target="_blank" rel="noreferrer" className="btn-outline-linen" style={{ textDecoration: 'none' }}>
+                  ⬇ Export .MD
+                </a>
+                <button onClick={() => setSelectedMeeting(null)} className="btn-outline-linen">✕</button>
+              </div>
+            </div>
+
+            <p style={{ fontSize: '14px', color: 'var(--color-ink-black)', lineHeight: 1.55, marginBottom: '16px' }}>
+              {selectedMeeting.summary}
+            </p>
+
+            <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '12px', marginBottom: '16px' }}>
+              <div style={{ background: 'var(--color-surface-subtle)', padding: '12px', borderRadius: '10px', border: '1px solid var(--color-soft-linen)' }}>
+                <div style={{ fontSize: '12px', fontWeight: 800, color: '#2563eb', marginBottom: '6px' }}>🔵 Decisions</div>
+                <ul style={{ paddingLeft: '16px', fontSize: '12.5px', color: 'var(--color-ink-black)', lineHeight: 1.5 }}>
+                  {(selectedMeeting.decisions || []).map((d, i) => <li key={i}>{d}</li>)}
+                </ul>
+              </div>
+              <div style={{ background: 'var(--color-surface-subtle)', padding: '12px', borderRadius: '10px', border: '1px solid var(--color-soft-linen)' }}>
+                <div style={{ fontSize: '12px', fontWeight: 800, color: '#d97706', marginBottom: '6px' }}>🟡 Risks</div>
+                <ul style={{ paddingLeft: '16px', fontSize: '12.5px', color: 'var(--color-ink-black)', lineHeight: 1.5 }}>
+                  {(selectedMeeting.risks && selectedMeeting.risks.length > 0 ? selectedMeeting.risks : ['No risks recorded']).map((r, i) => <li key={i}>{r}</li>)}
+                </ul>
+              </div>
+            </div>
+
+            <div style={{ background: 'var(--color-surface-subtle)', padding: '14px', borderRadius: '10px', border: '1px solid var(--color-soft-linen)' }}>
+              <div style={{ fontSize: '12px', fontWeight: 800, color: 'var(--color-stone)', marginBottom: '8px', textTransform: 'uppercase' }}>
+                📜 Verbatim Transcript
+              </div>
+              <pre style={{ fontSize: '12.5px', color: 'var(--color-ink-black)', whiteSpace: 'pre-wrap', fontFamily: 'ui-monospace, monospace', lineHeight: 1.55, maxHeight: '240px', overflowY: 'auto' }}>
+                {selectedMeeting.transcript}
+              </pre>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 };

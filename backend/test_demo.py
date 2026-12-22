@@ -1,77 +1,63 @@
+import os
 from models import MeetingInput
 from agents.orchestrator import MultiAgentOrchestrator
+from agents.copilot_agent import CopilotAgent
 import database
-import json
+
 
 def run_demo_simulation():
-    print("=" * 70)
-    print("⚡ SMARTMEET AI v2 — MULTI-AGENT EXECUTION DEMO SIMULATION ⚡")
-    print("=" * 70)
+    print("=" * 72)
+    print("SMARTMEET AI v3.0 -- MULTI-AGENT PIPELINE & COPILOT VERIFICATION")
+    print("=" * 72)
 
-    # Step 1: Input Meeting Speech
     input_data = MeetingInput(
-        title="Project Kickoff & Release Sync",
+        title="Sprint 13 Release Readiness Review",
         transcript=(
-            "Rahul: Can you finish the Login UI prototype by Friday? "
-            "Priya: Sure, I will prepare the test plan by next Wednesday. "
-            "Alex: Great! We also decided to postpone the production deployment until security audit completes."
+            "Alex: Good morning team. Let's review our Sprint 13 deliverables.\n"
+            "Priya: Dashboard latency dropped by 34% and automated tests are complete.\n"
+            "Kevin: The OCR worker queue still has a CPU bottleneck under peak traffic.\n"
+            "Alex: We decided to freeze new features until the failover audit passes.\n"
+            "Alex: Rahul, please finish the Login UI prototype by Friday.\n"
+            "Priya: I will prepare the disaster recovery test plan by next Wednesday.\n"
+            "Kevin: Can we confirm Redis staging credentials before Thursday?"
         ),
-        speakers=["Rahul", "Priya", "Alex"],
-        mode="demo"
+        speakers=["Alex", "Priya", "Kevin", "Rahul"],
+        mode="demo",
     )
 
-    print(f"\n🎙️  STEP 1: INGESTING MEETING CAPTURE")
-    print(f"Title: {input_data.title}")
-    print(f"Transcript Input:\n\"{input_data.transcript}\"")
-
-    # Step 2: Run Multi-Agent Orchestrator Pipeline
-    print(f"\n🤖 STEP 2: RUNNING MULTI-AGENT ORCHESTRATOR PIPELINE...")
     orchestrator = MultiAgentOrchestrator()
     result = orchestrator.run_pipeline(input_data)
 
-    print("\n--- 📝 SUMMARY AGENT OUTPUT ---")
+    assert result["summary"], "Summary should not be empty"
+    assert len(result["tasks"]) >= 2, f"Expected >= 2 tasks, got {len(result['tasks'])}"
+    assert len(result["decisions"]) >= 1, "Expected >= 1 decision"
+    assert len(result["risks"]) >= 1, "Expected >= 1 risk"
+    assert len(result["completed_work"]) >= 1, "Expected >= 1 completed item"
+    assert len(result["questions"]) >= 1, "Expected >= 1 open question"
+    assert 35 <= result["health_score"] <= 98, "Health score out of range"
+    assert len(result["speaker_stats"]) >= 3, "Expected speaker stats"
+
     print(f"Summary: {result['summary']}")
-    print("Key Decisions:")
-    for d in result["decisions"]:
-        print(f"  ✓ {d}")
-
-    print("\n--- 🔍 VALIDATION AGENT OUTPUT ---")
-    print(f"Validation Status: {result['validation_status']}")
-    print(f"Overall Confidence Rating: {int(result['overall_confidence'] * 100)}%")
-
-    print("\n--- 🛠️  EXTRACTED ENRICHED ACTION ITEMS ---")
-    for i, t in enumerate(result["tasks"], 1):
-        print(f"Task #{i}: {t['task']}")
-        print(f"   👤 Owner: {t['owner']}")
-        print(f"   📅 Target Deadline: {t['deadline']}")
-        print(f"   🔥 Priority Level: {t['priority']}")
-        print(f"   🎯 Confidence Score: {int(t['confidence'] * 100)}%")
-        print(f"   🧠 Cross-Meeting Memory Note: {t['cross_meeting_note']}\n")
-
-    # Step 3: Human-in-the-Loop Approval & SQL Commit
-    print("✨ STEP 3: HUMAN-IN-THE-LOOP APPROVAL PORTAL")
-    print("Simulating User Verification & Approval...")
-    approved_tasks = []
+    print(f"Health Score: {result['health_score']}% | Tone: {result['sentiment_label']}")
+    print(f"Decisions ({len(result['decisions'])}): {result['decisions']}")
+    print(f"Risks ({len(result['risks'])}): {result['risks']}")
+    print(f"Questions ({len(result['questions'])}): {result['questions']}")
+    print(f"Memory Matches ({len(result['memory_matches'])}): {[m['meeting_title'] for m in result['memory_matches']]}")
+    print(f"Extracted Tasks ({len(result['tasks'])}):")
     for t in result["tasks"]:
-        t["meeting_id"] = "m-demo-2026"
-        t["status"] = "Pending"
-        approved_tasks.append(t)
+        print(f"  - {t['task']} | Owner={t['owner']} | Due={t['deadline']} | Prio={t['priority']} | Hrs={t['estimated_hours']} | Subtasks={len(t['subtasks'])}")
 
-    database.add_tasks(approved_tasks)
-    print(f"✅ Committed {len(approved_tasks)} verified tasks into SQLite database (smartmeet.db)!")
+    copilot = CopilotAgent()
+    chat_res = copilot.chat("Who is overloaded right now?")
+    assert chat_res["answer"], "Copilot answer should not be empty"
+    print(f"\nCopilot Workload Check:\n{chat_res['answer']}")
 
-    # Step 4: Check Cross-Meeting Memory & Status Recap
-    print("\n🧠 STEP 4: CROSS-MEETING INTELLIGENCE RECAP")
-    recap = orchestrator.cross_meeting_agent.generate_recap()
-    print(f"Status Recap: {recap.status_recap_text}")
-    print(f"Total Tracked Tasks: {recap.total_previous_tasks}")
-    print(f"  - Completed: {recap.completed_count}")
-    print(f"  - Active/Pending: {recap.pending_count}")
-    print(f"  - Blocked: {recap.blocked_count}")
+    search_res = copilot.search("Redis")
+    assert search_res["total_hits"] >= 1, "Expected hits for Redis"
+    print(f"\nSemantic Search ('Redis') -> {search_res['total_hits']} hits: {search_res['answer']}")
 
-    print("\n=" * 70)
-    print("🎉 DEMO SIMULATION COMPLETED SUCCESSFULLY!")
-    print("=" * 70)
+    print("\nALL BACKEND PIPELINE ASSERTIONS PASSED!")
+
 
 if __name__ == "__main__":
     run_demo_simulation()

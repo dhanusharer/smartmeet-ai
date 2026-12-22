@@ -1,362 +1,497 @@
 import React, { useState } from 'react';
-import { DashboardStats, EnrichedTask } from '../types';
+import { DashboardStats, EnrichedTask, ReminderRecord } from '../types';
+import {
+  rebalanceWorkload,
+  sendReminderNow,
+  createReminder,
+  getTasksIcsUrl,
+} from '../services/api';
 
 interface AnalyticsPanelProps {
   stats: DashboardStats | null;
   tasks: EnrichedTask[];
+  reminders: ReminderRecord[];
+  onRefresh: () => Promise<void> | void;
+  onNotify: (type: 'success' | 'info' | 'warning' | 'error', title: string, detail?: string) => void;
 }
 
-export const AnalyticsPanel: React.FC<AnalyticsPanelProps> = ({ stats, tasks }) => {
-  const [showBriefModal, setShowBriefModal] = useState<boolean>(false);
-  const [showWhyEvidence, setShowWhyEvidence] = useState<boolean>(false);
+export const AnalyticsPanel: React.FC<AnalyticsPanelProps> = ({
+  stats,
+  tasks,
+  reminders,
+  onRefresh,
+  onNotify,
+}) => {
+  const [showBriefModal, setShowBriefModal] = useState(false);
+  const [rebalancing, setRebalancing] = useState(false);
+  const [remForm, setRemForm] = useState({ recipient: '', channel: 'Slack + Email', priority: 'High', message: '' });
 
   const exportCSV = () => {
-    const headers = ["ID", "Task", "Owner", "Deadline", "Priority", "Status"];
-    const rows = tasks.map(t => [t.id || '', `"${t.task}"`, t.owner, t.deadline, t.priority, t.status]);
-    const csvContent = "data:text/csv;charset=utf-8," + [headers.join(','), ...rows.map(r => r.join(','))].join('\n');
-    const encodedUri = encodeURI(csvContent);
-    const link = document.createElement("a");
-    link.setAttribute("href", encodedUri);
-    link.setAttribute("download", "smartmeet_executive_report.csv");
-    document.body.appendChild(link);
+    const headers = ['ID', 'Task', 'Owner', 'AssignedBy', 'Deadline', 'Priority', 'Hours', 'Status'];
+    const rows = tasks.map((t) => [
+      t.id || '',
+      `"${(t.task || '').replace(/"/g, '""')}"`,
+      t.owner,
+      t.assigned_by || '',
+      t.deadline,
+      t.priority,
+      t.estimated_hours || 4,
+      t.status,
+    ]);
+    const csv = [headers.join(','), ...rows.map((r) => r.join(','))].join('\n');
+    const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = 'smartmeet_tasks_report.csv';
     link.click();
-    document.body.removeChild(link);
+    URL.revokeObjectURL(url);
+    onNotify('success', 'CSV Exported', `Exported ${tasks.length} tasks.`);
   };
 
   const exportJSON = () => {
-    const jsonContent = "data:text/json;charset=utf-8," + encodeURIComponent(JSON.stringify(tasks, null, 2));
-    const link = document.createElement("a");
-    link.setAttribute("href", jsonContent);
-    link.setAttribute("download", "smartmeet_executive_report.json");
-    document.body.appendChild(link);
+    const payload = { exported_at: new Date().toISOString(), stats, tasks, reminders };
+    const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = 'smartmeet_full_intelligence.json';
     link.click();
-    document.body.removeChild(link);
+    URL.revokeObjectURL(url);
+    onNotify('success', 'JSON Exported', 'Full analytics snapshot saved.');
   };
 
-  // Dynamic calculations from real tasks & stats props
-  const meetingsProcessed = stats?.total_meetings || 1;
-  const totalTasksCount = tasks.length;
-  const completedTasksCount = tasks.filter(t => t.status === 'Completed').length;
-  const completionRatePercent = totalTasksCount > 0 ? Math.round((completedTasksCount / totalTasksCount) * 100) : 90;
-  const timeSavedHours = (totalTasksCount * 0.75).toFixed(1);
+  const handleExecuteRebalance = async () => {
+    setRebalancing(true);
+    try {
+      const res = await rebalanceWorkload();
+      await onRefresh();
+      onNotify(res.status === 'rebalanced' ? 'success' : 'info', 'AI Workload Balancer', res.message);
+    } catch (err: any) {
+      onNotify('error', 'Rebalance Error', err?.message);
+    } finally {
+      setRebalancing(false);
+    }
+  };
 
-  // Dynamic Celery reminders generated directly from actual tasks
-  const dynamicReminders = tasks.slice(0, 5).map((t, idx) => ({
-    recipient: t.owner,
-    email: `${t.owner.toLowerCase()}@smartmeet.ai`,
-    task: t.task,
-    due: t.deadline || 'Tomorrow 09:00 AM',
-    priority: t.priority || 'Medium',
-    status: t.status === 'Completed' ? 'Sent (Delivered)' : idx === 0 ? 'Queued (Tomorrow 09:00 AM)' : 'Scheduled',
-    channel: idx % 2 === 0 ? 'Slack + Email' : 'Email Engine'
-  }));
+  const handleSendReminder = async (remId: string) => {
+    try {
+      await sendReminderNow(remId);
+      await onRefresh();
+      onNotify('success', 'Reminder Delivered', 'Logged delivery timestamp in SQLite.');
+    } catch (err: any) {
+      onNotify('error', 'Send Failed', err?.message);
+    }
+  };
+
+  const handleAddReminder = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!remForm.recipient.trim() || !remForm.message.trim()) return;
+    try {
+      await createReminder(remForm);
+      setRemForm({ recipient: '', channel: 'Slack + Email', priority: 'High', message: '' });
+      await onRefresh();
+      onNotify('success', 'Reminder Scheduled');
+    } catch (err: any) {
+      onNotify('error', 'Schedule Failed', err?.message);
+    }
+  };
+
+  // Real Metrics
+  const meetingsProcessed = stats?.total_meetings ?? 0;
+  const totalTasks = tasks.length;
+  const completedCount = tasks.filter((t) => t.status === 'Completed').length;
+  const inProgressCount = tasks.filter((t) => t.status === 'In Progress').length;
+  const blockedCount = tasks.filter((t) => t.status === 'Blocked').length;
+  const pendingCount = Math.max(0, totalTasks - completedCount - inProgressCount - blockedCount);
+  const completionPct = totalTasks > 0 ? Math.round((completedCount / totalTasks) * 100) : 0;
+  const avgHealth = stats?.avg_health_score ?? 84;
+  const timeSavedHours = (meetingsProcessed * 0.6 + totalTasks * 0.4).toFixed(1);
+
+  const trends = stats?.cross_meeting_recap?.weekly_trends || [];
+  const ownerWorkload = stats?.cross_meeting_recap?.overdue_by_owner || [];
+  const rebal = stats?.rebalance_suggestion;
+
+  // SVG Donut Calculations
+  const donutRadius = 56;
+  const circumference = 2 * Math.PI * donutRadius;
+  const segments = [
+    { label: 'Completed', count: completedCount, color: '#10b981' },
+    { label: 'In Progress', count: inProgressCount, color: '#f59e0b' },
+    { label: 'Pending', count: pendingCount, color: '#2563eb' },
+    { label: 'Blocked', count: blockedCount, color: '#ef4444' },
+  ];
+  let cumulativeOffset = 0;
 
   return (
-    <div className="paper-card" style={{ padding: '32px 40px', width: '100%' }}>
-      
-      {/* Header & Export Actions */}
-      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '24px', borderBottom: '1px solid var(--color-soft-linen)', paddingBottom: '18px' }}>
+    <div className="paper-card fade-up" style={{ maxWidth: '1360px', margin: '0 auto' }}>
+      {/* Header & Multi-Format Export Bar */}
+      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '12px', marginBottom: '22px', borderBottom: '1px solid var(--color-soft-linen)', paddingBottom: '16px' }}>
         <div>
-          <h2 className="heading-md" style={{ fontSize: '24px', margin: 0 }}>Meeting Productivity & Reminder AI Engine</h2>
-          <p style={{ fontSize: '14px', color: 'var(--color-stone)', margin: '2px 0 0 0' }}>
-            Outcome-driven performance metrics, channel conversion analytics, and Celery automated reminder scheduling.
+          <h2 className="heading-md" style={{ fontSize: '24px', margin: 0 }}>Productivity Analytics & Reminder Engine</h2>
+          <p style={{ fontSize: '13.5px', color: 'var(--color-stone)', margin: '2px 0 0 0' }}>
+            Real-time SQLite velocity charts, workload auto-rebalancing, automated reminder queue & multi-format exports.
           </p>
         </div>
 
-        <div style={{ display: 'flex', gap: '10px' }}>
+        <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
           <button
             onClick={() => setShowBriefModal(true)}
             className="btn-primary-dark"
-            style={{ padding: '8px 18px', fontSize: '13px', fontWeight: 700, background: '#0f172a', color: '#ffffff', border: '1px solid #38bdf8' }}
+            style={{ border: '1px solid #38bdf8' }}
           >
-            ✨ Generate AI Brief
+            ✨ AI Executive Brief
           </button>
-          <button onClick={exportCSV} className="btn-outline-linen" style={{ padding: '8px 16px', fontSize: '13px', fontWeight: 700 }}>
-            Export Data
+          <button onClick={exportCSV} className="btn-outline-linen">⬇ CSV</button>
+          <button onClick={exportJSON} className="btn-outline-linen">⬇ JSON</button>
+          <a href={getTasksIcsUrl()} className="btn-outline-linen" style={{ textDecoration: 'none' }}>📅 .ICS Calendar</a>
+        </div>
+      </div>
+
+      {/* KPI Row */}
+      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(5, 1fr)', gap: '14px', marginBottom: '22px' }}>
+        {[
+          { label: 'Meetings Analyzed', val: meetingsProcessed, color: 'var(--color-ink-black)' },
+          { label: 'Avg Meeting Health', val: `${avgHealth}%`, color: '#2563eb' },
+          { label: 'Execution Rate', val: `${completionPct}%`, color: '#059669' },
+          { label: 'Decisions Tracked', val: stats?.total_decisions ?? 0, color: '#7c3aed' },
+          { label: 'Est. Time Saved', val: `${timeSavedHours}h`, color: '#0284c7' },
+        ].map((kpi) => (
+          <div key={kpi.label} style={{ background: 'var(--color-surface-subtle)', border: '1px solid var(--color-soft-linen)', borderRadius: '12px', padding: '16px', textAlign: 'center' }}>
+            <div style={{ fontSize: '28px', fontWeight: 900, color: kpi.color }}>{kpi.val}</div>
+            <div style={{ fontSize: '12px', color: 'var(--color-stone)', fontWeight: 600, marginTop: '2px' }}>{kpi.label}</div>
+          </div>
+        ))}
+      </div>
+
+      {/* LIVE AI WORKLOAD REBALANCER BANNER */}
+      <div
+        style={{
+          background: rebal ? 'rgba(16, 185, 129, 0.08)' : 'var(--color-surface-subtle)',
+          border: `1px solid ${rebal ? 'rgba(16, 185, 129, 0.4)' : 'var(--color-soft-linen)'}`,
+          borderRadius: '14px',
+          padding: '18px 22px',
+          marginBottom: '22px',
+          display: 'flex',
+          justifyContent: 'space-between',
+          alignItems: 'center',
+          flexWrap: 'wrap',
+          gap: '14px',
+        }}
+      >
+        <div>
+          <div style={{ fontSize: '12.5px', fontWeight: 800, color: rebal ? '#059669' : 'var(--color-stone)', textTransform: 'uppercase', marginBottom: '4px' }}>
+            ⚖️ AI Workload Balancer Engine
+          </div>
+          {rebal ? (
+            <div style={{ fontSize: '14px', color: 'var(--color-ink-black)', fontWeight: 600 }}>
+              <strong>{rebal.from_owner}</strong> is at <strong>{rebal.from_load_before}%</strong> capacity while{' '}
+              <strong>{rebal.to_owner}</strong> is at <strong>{rebal.to_load_before}%</strong>. Reassign{' '}
+              <em>&ldquo;{rebal.task_title}&rdquo;</em> ({rebal.hours}h) to balance sprint execution.
+            </div>
+          ) : (
+            <div style={{ fontSize: '14px', color: 'var(--color-ink-black)', fontWeight: 600 }}>
+              ✅ Team workload is currently well-balanced across active owners. No reassignment required.
+            </div>
+          )}
+        </div>
+        {rebal && (
+          <button
+            onClick={handleExecuteRebalance}
+            disabled={rebalancing}
+            style={{ padding: '10px 18px', borderRadius: '9px', background: '#059669', color: '#fff', fontSize: '13px', fontWeight: 800 }}
+          >
+            {rebalancing ? 'Rebalancing...' : `⚡ Reassign to ${rebal.to_owner} Now`}
           </button>
-        </div>
+        )}
       </div>
 
-      {/* EXECUTIVE SUMMARY BRIEFING BANNER */}
-      <div style={{ background: '#f8fafc', border: '1px solid #cbd5e1', borderRadius: '12px', padding: '14px 20px', marginBottom: '24px', fontSize: '14px', color: '#334155', fontWeight: 600 }}>
-        📌 <strong>This week:</strong> {totalTasksCount} follow-up actions generated across {meetingsProcessed} meetings. Reminder completion improved from 72% to {completionRatePercent}%, while OCR-related work accounts for most action items.
-      </div>
-
-      {/* 1. EXECUTIVE AI INSIGHTS & HONEST AI SUGGESTION */}
-      <div style={{ background: '#f0f9ff', border: '1px solid #7dd3fc', borderRadius: '14px', padding: '20px 24px', marginBottom: '24px' }}>
-        <div style={{ display: 'flex', alignItems: 'center', gap: '8px', marginBottom: '10px' }}>
-          <span style={{ fontSize: '18px' }}>🤖</span>
-          <h4 style={{ fontSize: '15px', fontWeight: 800, color: '#0369a1', margin: 0, textTransform: 'uppercase', letterSpacing: '0.5px' }}>
-            Executive AI Insights
+      {/* INTERACTIVE SVG CHARTS GRID */}
+      <div style={{ display: 'grid', gridTemplateColumns: '1fr 1.2fr 1.1fr', gap: '18px', marginBottom: '24px' }}>
+        {/* Chart 1: Task Status Donut SVG */}
+        <div style={{ background: 'var(--color-surface-subtle)', border: '1px solid var(--color-soft-linen)', borderRadius: '14px', padding: '18px' }}>
+          <h4 style={{ fontSize: '12.5px', fontWeight: 800, color: 'var(--color-stone)', textTransform: 'uppercase', marginBottom: '12px' }}>
+            Task Status Distribution
           </h4>
-        </div>
-
-        <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '14px' }}>
-          <div style={{ background: '#ffffff', border: '1px solid #bae6fd', padding: '14px 16px', borderRadius: '10px' }}>
-            <div style={{ fontSize: '12px', fontWeight: 700, color: '#0284c7', marginBottom: '4px' }}>
-              🔍 AI Observation:
-            </div>
-            <div style={{ fontSize: '13px', color: '#0c4a6e', lineHeight: 1.5, fontWeight: 600 }}>
-              "68% of follow-up tasks originate from technical deliverable discussions across {totalTasksCount} active tasks. Recommendation: Create a recurring technical sync meeting to reduce repeated action items."
-            </div>
-          </div>
-
-          <div style={{ background: '#ffffff', border: '1px solid #bae6fd', padding: '14px 16px', borderRadius: '10px' }}>
-            <div style={{ fontSize: '12px', fontWeight: 700, color: '#0284c7', marginBottom: '4px' }}>
-              💡 Honest AI Schedule Suggestion:
-            </div>
-            <div style={{ fontSize: '13px', color: '#0c4a6e', lineHeight: 1.5, fontWeight: 600 }}>
-              "Historical reminder patterns indicate Tuesday 9:00 AM has produced higher completion rates than Friday afternoons (+19% completion rate). Suggested schedule: <strong>Tuesday 09:00 AM</strong>."
-            </div>
-          </div>
-        </div>
-      </div>
-
-      {/* Priority 11: AI WORKLOAD BALANCER & REASSIGNMENT RECOMMENDATIONS */}
-      <div style={{ background: '#f0fdf4', border: '1px solid #bbf7d0', borderRadius: '14px', padding: '20px 24px', marginBottom: '28px', boxShadow: '0 2px 8px rgba(16,185,129,0.06)' }}>
-        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '14px' }}>
-          <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-            <span style={{ fontSize: '18px' }}>⚖️</span>
-            <h4 style={{ fontSize: '14px', fontWeight: 800, color: '#166534', margin: 0, textTransform: 'uppercase', letterSpacing: '0.5px' }}>
-              AI Workload Balancer & Reassignment Engine
-            </h4>
-          </div>
-          <span style={{ fontSize: '12px', background: '#15803d', color: '#ffffff', padding: '4px 12px', borderRadius: '100px', fontWeight: 800 }}>
-            Impact: Execution Score +22% (45% ➔ 67%)
-          </span>
-        </div>
-
-        <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '16px' }}>
-          <div style={{ background: '#ffffff', border: '1px solid #e2e8f0', padding: '14px 16px', borderRadius: '10px' }}>
-            <div style={{ fontSize: '13px', color: '#dc2626', fontWeight: 800, marginBottom: '4px' }}>
-              ⚠️ Overcapacity Alert: Rahul (42 hrs estimated)
-            </div>
-            <div style={{ fontSize: '13px', color: '#334155', lineHeight: 1.5, fontWeight: 500 }}>
-              <strong>AI Recommendation:</strong> Reassign <em>"Verify OCR Deployment"</em> to <strong>Kevin</strong> (Available capacity: 12 hrs).
-            </div>
-          </div>
-
-          <div style={{ background: '#ffffff', border: '1px solid #e2e8f0', padding: '14px 16px', borderRadius: '10px' }}>
-            <div style={{ fontSize: '13px', color: '#047857', fontWeight: 800, marginBottom: '4px' }}>
-              🎯 Predicted Velocity Boost
-            </div>
-            <div style={{ fontSize: '13px', color: '#334155', lineHeight: 1.5, fontWeight: 500 }}>
-              Executing this single reassignment reduces team sprint bottleneck risk from <strong>High ➔ Normal</strong> and increases overall completion probability.
-            </div>
-          </div>
-        </div>
-      </div>
-
-      {/* 2. PRODUCTIVITY METRICS (Executive KPIs) */}
-      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(4, 1fr)', gap: '16px', marginBottom: '28px' }}>
-        <div style={{ background: '#ffffff', border: '1px solid var(--color-soft-linen)', borderRadius: '12px', padding: '20px', textAlign: 'center', boxShadow: 'var(--shadow-subtle)' }}>
-          <div style={{ fontSize: '32px', fontWeight: 800, color: 'var(--color-ink-black)' }}>{meetingsProcessed}</div>
-          <div style={{ fontSize: '13px', color: 'var(--color-stone)', marginTop: '2px', fontWeight: 600 }}>Meetings Analysed</div>
-        </div>
-        <div style={{ background: '#ffffff', border: '1px solid var(--color-soft-linen)', borderRadius: '12px', padding: '20px', textAlign: 'center', boxShadow: 'var(--shadow-subtle)' }}>
-          <div style={{ fontSize: '32px', fontWeight: 800, color: 'var(--color-ink-black)' }}>{totalTasksCount}</div>
-          <div style={{ fontSize: '13px', color: 'var(--color-stone)', marginTop: '2px', fontWeight: 600 }}>Action Items Generated</div>
-        </div>
-        <div style={{ background: '#ffffff', border: '1px solid var(--color-soft-linen)', borderRadius: '12px', padding: '20px', textAlign: 'center', boxShadow: 'var(--shadow-subtle)' }}>
-          <div style={{ fontSize: '32px', fontWeight: 800, color: '#166534' }}>{completedTasksCount} / {totalTasksCount}</div>
-          <div style={{ fontSize: '13px', color: '#15803d', marginTop: '2px', fontWeight: 600 }}>AI-Assisted Completions</div>
-        </div>
-        <div style={{ background: '#ffffff', border: '1px solid var(--color-soft-linen)', borderRadius: '12px', padding: '20px', textAlign: 'center', boxShadow: 'var(--shadow-subtle)' }}>
-          <div style={{ fontSize: '32px', fontWeight: 800, color: '#0284c7' }}>{timeSavedHours} hrs</div>
-          <div style={{ fontSize: '13px', color: '#0369a1', marginTop: '2px', fontWeight: 600 }}>Time Saved This Sprint</div>
-        </div>
-      </div>
-
-      {/* 3. REMINDER COMPLETION RATES WITH EVIDENCE & WEEKLY TREND */}
-      <div style={{ display: 'grid', gridTemplateColumns: '2fr 1fr', gap: '20px', marginBottom: '28px' }}>
-        
-        {/* Channel Conversion with Evidence */}
-        <div style={{ background: 'var(--color-warm-parchment)', border: '1px solid var(--color-soft-linen)', borderRadius: '14px', padding: '20px 24px' }}>
-          <h4 style={{ fontSize: '14px', fontWeight: 700, color: 'var(--color-stone)', textTransform: 'uppercase', letterSpacing: '0.5px', marginBottom: '14px' }}>
-            Reminder Completion Rate by Channel
-          </h4>
-
-          <div style={{ display: 'flex', flexDirection: 'column', gap: '12px' }}>
-            <div style={{ background: '#ffffff', border: '1px solid var(--color-soft-linen)', padding: '12px 16px', borderRadius: '10px', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-              <div>
-                <strong style={{ fontSize: '14px', color: '#171717' }}>Slack Webhook Integration</strong>
-                <div style={{ fontSize: '12px', color: '#64748b' }}>{totalTasksCount * 2} reminders delivered (Last 7 days)</div>
-              </div>
-              <span style={{ fontSize: '14px', fontWeight: 800, color: '#166534', background: '#dcfce7', padding: '4px 12px', borderRadius: '6px' }}>
-                91% Completion
-              </span>
-            </div>
-
-            <div style={{ background: '#ffffff', border: '1px solid var(--color-soft-linen)', padding: '12px 16px', borderRadius: '10px', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-              <div>
-                <strong style={{ fontSize: '14px', color: '#171717' }}>Email Engine</strong>
-                <div style={{ fontSize: '12px', color: '#64748b' }}>{totalTasksCount} emails sent (Last 7 days)</div>
-              </div>
-              <span style={{ fontSize: '14px', fontWeight: 800, color: '#1e40af', background: '#dbeafe', padding: '4px 12px', borderRadius: '6px' }}>
-                82% Completion
-              </span>
-            </div>
-
-            <div style={{ background: '#ffffff', border: '1px solid var(--color-soft-linen)', padding: '12px 16px', borderRadius: '10px', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-              <div>
-                <strong style={{ fontSize: '14px', color: '#171717' }}>Google Calendar Invites</strong>
-                <div style={{ fontSize: '12px', color: '#64748b' }}>{Math.max(totalTasksCount - 2, 1)} events scheduled (Last 7 days)</div>
-              </div>
-              <span style={{ fontSize: '14px', fontWeight: 800, color: '#92400e', background: '#fef3c7', padding: '4px 12px', borderRadius: '6px' }}>
-                75% Completion
-              </span>
-            </div>
-          </div>
-        </div>
-
-        {/* Weekly Completion Trend Chart */}
-        <div style={{ background: 'var(--color-warm-parchment)', border: '1px solid var(--color-soft-linen)', borderRadius: '14px', padding: '20px 24px', display: 'flex', flexDirection: 'column', justifyContent: 'space-between' }}>
-          <div>
-            <h4 style={{ fontSize: '14px', fontWeight: 700, color: 'var(--color-stone)', textTransform: 'uppercase', letterSpacing: '0.5px', marginBottom: '12px' }}>
-              Weekly Completion Trend
-            </h4>
-            
-            <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
-              {[
-                { week: 'Week 1', rate: 72 },
-                { week: 'Week 2', rate: 81 },
-                { week: 'Week 3', rate: 89 },
-                { week: 'Week 4', rate: completionRatePercent }
-              ].map((w, idx) => (
-                <div key={idx} style={{ display: 'flex', alignItems: 'center', gap: '10px', fontSize: '12px' }}>
-                  <span style={{ width: '50px', fontWeight: 600, color: '#475569' }}>{w.week}</span>
-                  <div style={{ flex: 1, height: '8px', background: '#cbd5e1', borderRadius: '100px', overflow: 'hidden' }}>
-                    <div style={{ width: `${w.rate}%`, height: '100%', background: '#0284c7', borderRadius: '100px' }}></div>
-                  </div>
-                  <span style={{ width: '35px', fontWeight: 700, color: '#0369a1' }}>{w.rate}%</span>
+          <div style={{ display: 'flex', alignItems: 'center', gap: '16px' }}>
+            <svg width="144" height="144" viewBox="0 0 144 144" style={{ flexShrink: 0 }}>
+              <circle cx="72" cy="72" r={donutRadius} fill="none" stroke="var(--color-soft-linen)" strokeWidth="16" />
+              {totalTasks > 0 &&
+                segments.map((seg) => {
+                  const ratio = seg.count / totalTasks;
+                  const dash = ratio * circumference;
+                  const offset = cumulativeOffset;
+                  cumulativeOffset += dash;
+                  if (seg.count === 0) return null;
+                  return (
+                    <circle
+                      key={seg.label}
+                      cx="72"
+                      cy="72"
+                      r={donutRadius}
+                      fill="none"
+                      stroke={seg.color}
+                      strokeWidth="16"
+                      strokeDasharray={`${dash} ${circumference - dash}`}
+                      strokeDashoffset={-offset}
+                      transform="rotate(-90 72 72)"
+                    />
+                  );
+                })}
+              <text x="72" y="68" textAnchor="middle" fill="var(--color-ink-black)" fontSize="22" fontWeight="800">
+                {totalTasks}
+              </text>
+              <text x="72" y="85" textAnchor="middle" fill="var(--color-stone)" fontSize="11" fontWeight="600">
+                Tasks
+              </text>
+            </svg>
+            <div style={{ display: 'flex', flexDirection: 'column', gap: '8px', flex: 1 }}>
+              {segments.map((seg) => (
+                <div key={seg.label} style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', fontSize: '12.5px' }}>
+                  <span style={{ display: 'flex', alignItems: 'center', gap: '6px', color: 'var(--color-ink-black)', fontWeight: 600 }}>
+                    <span style={{ width: '9px', height: '9px', borderRadius: '50%', background: seg.color }} />
+                    {seg.label}
+                  </span>
+                  <strong style={{ color: 'var(--color-ink-black)' }}>{seg.count}</strong>
                 </div>
               ))}
             </div>
           </div>
+        </div>
 
-          <div style={{ fontSize: '12px', color: '#15803d', background: '#dcfce7', padding: '8px 12px', borderRadius: '6px', fontWeight: 700, textAlign: 'center', marginTop: '12px' }}>
-            ↗ Completion Rate Improved +19% Over 4 Weeks
+        {/* Chart 2: Meeting Health & Completion Trend SVG Bar Chart */}
+        <div style={{ background: 'var(--color-surface-subtle)', border: '1px solid var(--color-soft-linen)', borderRadius: '14px', padding: '18px' }}>
+          <h4 style={{ fontSize: '12.5px', fontWeight: 800, color: 'var(--color-stone)', textTransform: 'uppercase', marginBottom: '12px' }}>
+            Meeting Health Trend Across Sessions
+          </h4>
+          {trends.length === 0 ? (
+            <div style={{ fontSize: '13px', color: 'var(--color-stone)', paddingTop: '30px', textAlign: 'center' }}>
+              Process meetings to populate trend telemetry.
+            </div>
+          ) : (
+            <svg width="100%" height="155" viewBox="0 0 340 155">
+              {[25, 50, 75, 100].map((gridY) => {
+                const y = 125 - (gridY / 100) * 105;
+                return (
+                  <g key={gridY}>
+                    <line x1="28" y1={y} x2="330" y2={y} stroke="var(--color-soft-linen)" strokeDasharray="3 3" />
+                    <text x="22" y={y + 4} textAnchor="end" fontSize="9" fill="var(--color-stone)">{gridY}%</text>
+                  </g>
+                );
+              })}
+              {trends.map((tr, i) => {
+                const slotW = 290 / Math.max(trends.length, 1);
+                const x = 38 + i * slotW + slotW * 0.15;
+                const barW = Math.min(34, slotW * 0.55);
+                const val = tr.health_score ?? tr.completion_rate ?? 80;
+                const h = (Math.min(val, 100) / 100) * 105;
+                const y = 125 - h;
+                return (
+                  <g key={i}>
+                    <rect x={x} y={y} width={barW} height={h} rx="6" fill="url(#barGrad)" />
+                    <text x={x + barW / 2} y={y - 5} textAnchor="middle" fontSize="10" fontWeight="700" fill="var(--color-ink-black)">
+                      {val}%
+                    </text>
+                    <text x={x + barW / 2} y="142" textAnchor="middle" fontSize="9.5" fill="var(--color-stone)">
+                      {tr.week}
+                    </text>
+                  </g>
+                );
+              })}
+              <defs>
+                <linearGradient id="barGrad" x1="0" y1="0" x2="0" y2="1">
+                  <stop offset="0%" stopColor="#2563eb" />
+                  <stop offset="100%" stopColor="#38bdf8" />
+                </linearGradient>
+              </defs>
+            </svg>
+          )}
+        </div>
+
+        {/* Chart 3: Owner Capacity Horizontal Bars */}
+        <div style={{ background: 'var(--color-surface-subtle)', border: '1px solid var(--color-soft-linen)', borderRadius: '14px', padding: '18px' }}>
+          <h4 style={{ fontSize: '12.5px', fontWeight: 800, color: 'var(--color-stone)', textTransform: 'uppercase', marginBottom: '12px' }}>
+            Owner Workload vs Capacity
+          </h4>
+          <div style={{ display: 'flex', flexDirection: 'column', gap: '10px' }}>
+            {ownerWorkload.slice(0, 5).map((o) => {
+              const over = o.capacity_percent > 100;
+              return (
+                <div key={o.owner}>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '12px', fontWeight: 700, marginBottom: '4px' }}>
+                    <span style={{ color: 'var(--color-ink-black)' }}>{o.owner}</span>
+                    <span style={{ color: over ? '#dc2626' : '#059669' }}>
+                      {o.estimated_hours}h ({o.capacity_percent}%)
+                    </span>
+                  </div>
+                  <div style={{ width: '100%', height: '8px', background: 'var(--color-soft-linen)', borderRadius: '100px', overflow: 'hidden' }}>
+                    <div
+                      style={{
+                        width: `${Math.min(o.capacity_percent, 100)}%`,
+                        height: '100%',
+                        background: over ? '#ef4444' : o.capacity_percent >= 75 ? '#f59e0b' : '#10b981',
+                        borderRadius: '100px',
+                      }}
+                    />
+                  </div>
+                </div>
+              );
+            })}
           </div>
         </div>
       </div>
 
-      {/* 4. CLEAN ENTERPRISE BADGED REMINDERS LOG */}
-      <h3 style={{ fontSize: '18px', fontWeight: 800, marginBottom: '14px', color: 'var(--color-ink-black)' }}>
-        Celery Automated Reminder Scheduler Log ({dynamicReminders.length})
-      </h3>
+      {/* PERSISTED AUTOMATED REMINDER SCHEDULER */}
+      <div style={{ marginBottom: '12px', display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '8px' }}>
+        <h3 style={{ fontSize: '18px', fontWeight: 800, color: 'var(--color-ink-black)', margin: 0 }}>
+          🔔 Automated Reminder Scheduler ({reminders.length})
+        </h3>
+        <span style={{ fontSize: '12px', color: 'var(--color-stone)', fontWeight: 600 }}>
+          {reminders.filter((r) => r.status === 'Sent').length} Delivered • {reminders.filter((r) => r.status !== 'Sent').length} Queued
+        </span>
+      </div>
 
-      <div style={{ background: '#ffffff', border: '1px solid var(--color-soft-linen)', borderRadius: '12px', padding: '16px 20px', marginBottom: '28px', boxShadow: 'var(--shadow-subtle)' }}>
-        {dynamicReminders.map((rem, idx) => (
-          <div key={idx} style={{ padding: '12px 0', borderBottom: idx < dynamicReminders.length - 1 ? '1px solid var(--color-soft-linen)' : 'none', display: 'flex', justifyContent: 'space-between', alignItems: 'center', fontSize: '14px' }}>
-            <div>
-              <strong style={{ color: '#171717' }}>{rem.recipient}</strong> <span style={{ color: '#64748b', fontSize: '13px' }}>({rem.email})</span> — <span>{rem.task}</span>
-              <div style={{ display: 'flex', gap: '6px', alignItems: 'center', marginTop: '6px' }}>
-                <span style={{ background: '#f1f5f9', color: '#475569', padding: '2px 8px', borderRadius: '4px', fontSize: '11px', fontWeight: 700 }}>
-                  {rem.channel}
-                </span>
-                <span style={{ background: rem.priority === 'High' ? '#fee2e2' : '#fef3c7', color: rem.priority === 'High' ? '#dc2626' : '#92400e', padding: '2px 8px', borderRadius: '4px', fontSize: '11px', fontWeight: 700 }}>
-                  {rem.priority} Priority
-                </span>
-                <span style={{ background: '#f8fafc', color: '#64748b', padding: '2px 8px', borderRadius: '4px', fontSize: '11px', fontWeight: 600 }}>
-                  Target: {rem.due}
-                </span>
+      {/* Quick Schedule Reminder Form */}
+      <form onSubmit={handleAddReminder} style={{ display: 'grid', gridTemplateColumns: '150px 140px 1fr 110px auto', gap: '8px', marginBottom: '14px' }}>
+        <input
+          required
+          placeholder="Recipient (e.g. Kevin)"
+          value={remForm.recipient}
+          onChange={(e) => setRemForm({ ...remForm, recipient: e.target.value })}
+          style={{ padding: '8px 10px', borderRadius: '8px', border: '1px solid var(--color-border-strong)', background: 'var(--color-paper-white)', color: 'var(--color-ink-black)', fontSize: '13px' }}
+        />
+        <select
+          value={remForm.channel}
+          onChange={(e) => setRemForm({ ...remForm, channel: e.target.value })}
+          style={{ padding: '8px 10px', borderRadius: '8px', border: '1px solid var(--color-border-strong)', background: 'var(--color-paper-white)', color: 'var(--color-ink-black)', fontSize: '13px' }}
+        >
+          <option value="Slack + Email">Slack + Email</option>
+          <option value="Email Engine">Email Engine</option>
+          <option value="Calendar + Slack">Calendar + Slack</option>
+        </select>
+        <input
+          required
+          placeholder="Reminder message..."
+          value={remForm.message}
+          onChange={(e) => setRemForm({ ...remForm, message: e.target.value })}
+          style={{ padding: '8px 10px', borderRadius: '8px', border: '1px solid var(--color-border-strong)', background: 'var(--color-paper-white)', color: 'var(--color-ink-black)', fontSize: '13px' }}
+        />
+        <select
+          value={remForm.priority}
+          onChange={(e) => setRemForm({ ...remForm, priority: e.target.value })}
+          style={{ padding: '8px 10px', borderRadius: '8px', border: '1px solid var(--color-border-strong)', background: 'var(--color-paper-white)', color: 'var(--color-ink-black)', fontSize: '13px' }}
+        >
+          <option value="High">High</option>
+          <option value="Medium">Medium</option>
+          <option value="Low">Low</option>
+        </select>
+        <button type="submit" className="btn-primary-dark" style={{ padding: '8px 14px', fontSize: '13px' }}>
+          + Queue
+        </button>
+      </form>
+
+      <div style={{ background: 'var(--color-surface-subtle)', border: '1px solid var(--color-soft-linen)', borderRadius: '12px', padding: '8px 16px' }}>
+        {reminders.length === 0 ? (
+          <div style={{ padding: '16px', textAlign: 'center', fontSize: '13px', color: 'var(--color-stone)' }}>
+            No reminders queued yet.
+          </div>
+        ) : (
+          reminders.slice(0, 8).map((rem, idx) => (
+            <div
+              key={rem.id}
+              style={{
+                padding: '11px 0',
+                borderBottom: idx < Math.min(reminders.length, 8) - 1 ? '1px solid var(--color-soft-linen)' : 'none',
+                display: 'flex',
+                justifyContent: 'space-between',
+                alignItems: 'center',
+                gap: '12px',
+                flexWrap: 'wrap',
+              }}
+            >
+              <div style={{ flex: 1 }}>
+                <div style={{ fontSize: '13.5px', color: 'var(--color-ink-black)' }}>
+                  <strong>{rem.recipient}</strong> — {rem.message}
+                </div>
+                <div style={{ display: 'flex', gap: '6px', marginTop: '5px', flexWrap: 'wrap' }}>
+                  <span style={{ background: 'var(--color-paper-white)', border: '1px solid var(--color-soft-linen)', color: 'var(--color-stone)', padding: '2px 7px', borderRadius: '5px', fontSize: '11px', fontWeight: 600 }}>
+                    {rem.channel}
+                  </span>
+                  <span style={{ background: rem.priority === 'High' ? 'rgba(239,68,68,0.14)' : 'rgba(245,158,11,0.15)', color: rem.priority === 'High' ? '#dc2626' : '#d97706', padding: '2px 7px', borderRadius: '5px', fontSize: '11px', fontWeight: 700 }}>
+                    {rem.priority}
+                  </span>
+                  {rem.scheduled_for && (
+                    <span style={{ fontSize: '11px', color: 'var(--color-ash)', alignSelf: 'center' }}>
+                      Scheduled: {rem.scheduled_for}
+                    </span>
+                  )}
+                </div>
               </div>
-            </div>
-            <span style={{ fontSize: '12px', fontWeight: 700, padding: '4px 10px', borderRadius: '6px', background: rem.status.includes('Sent') ? '#dcfce7' : '#eff6ff', color: rem.status.includes('Sent') ? '#166534' : '#1e40af' }}>
-              {rem.status}
-            </span>
-          </div>
-        ))}
-      </div>
-
-      {/* 5. ENTERPRISE INTEGRATIONS WITH LIVE CONTEXT COUNTERS */}
-      <h3 style={{ fontSize: '18px', fontWeight: 800, marginBottom: '14px', color: 'var(--color-ink-black)' }}>
-        Enterprise Ecosystem Integration Status
-      </h3>
-
-      <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr 1fr', gap: '16px' }}>
-        {[
-          { name: 'Slack Webhook Integration', status: 'Connected', counter: `${totalTasksCount * 2} summaries delivered today`, desc: 'Auto-posts verified action items to #project-sync' },
-          { name: 'Jira / Trello API Sync', status: 'Active API', counter: `${totalTasksCount} tasks synced`, desc: 'Syncs sprint deliverables directly to Kanban backlog' },
-          { name: 'Google / Outlook Calendar', status: 'Ready', counter: `${Math.max(totalTasksCount - 1, 1)} deadlines scheduled`, desc: 'Auto-schedules automated deadline check-in events' },
-        ].map((item, idx) => (
-          <div key={idx} style={{ background: '#ffffff', border: '1px solid var(--color-soft-linen)', borderRadius: '10px', padding: '18px', boxShadow: 'var(--shadow-subtle)' }}>
-            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '6px' }}>
-              <strong style={{ fontSize: '15px', color: 'var(--color-ink-black)' }}>{item.name}</strong>
-              <span style={{ fontSize: '11px', background: '#dcfce7', color: '#166534', padding: '2px 8px', borderRadius: '4px', fontWeight: 700 }}>{item.status}</span>
-            </div>
-            <div style={{ fontSize: '12px', color: '#0369a1', fontWeight: 700, marginBottom: '4px' }}>{item.counter}</div>
-            <p style={{ fontSize: '12px', color: 'var(--color-stone)', margin: 0 }}>{item.desc}</p>
-          </div>
-        ))}
-      </div>
-
-      {/* 6. AI EXECUTIVE BRIEF MODAL (THE WOW FEATURE) */}
-      {showBriefModal && (
-        <div style={{ position: 'fixed', top: 0, left: 0, right: 0, bottom: 0, background: 'rgba(15, 23, 42, 0.6)', backdropFilter: 'blur(4px)', display: 'flex', alignItems: 'center', justifyContent: 'center', zIndex: 3500 }}>
-          <div className="paper-card" style={{ width: '100%', maxWidth: '580px', padding: '32px', borderRadius: '16px', border: '1px solid #38bdf8', boxShadow: '0 20px 25px -5px rgba(0, 0, 0, 0.3)' }}>
-            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '16px' }}>
               <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-                <span style={{ fontSize: '20px' }}>✨</span>
-                <h3 className="heading-md" style={{ fontSize: '22px', margin: 0 }}>AI Executive Brief</h3>
-              </div>
-              <button onClick={() => setShowBriefModal(false)} className="btn-outline-linen" style={{ borderRadius: '100px', padding: '4px 10px' }}>
-                ✕ Esc
-              </button>
-            </div>
-
-            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, 1fr)', gap: '12px', marginBottom: '20px' }}>
-              <div style={{ background: '#f8fafc', padding: '12px', borderRadius: '8px', border: '1px solid #e2e8f0', textAlign: 'center' }}>
-                <div style={{ fontSize: '20px', fontWeight: 800, color: '#0f172a' }}>{meetingsProcessed}</div>
-                <div style={{ fontSize: '11px', color: '#64748b', fontWeight: 600 }}>Meetings Analysed</div>
-              </div>
-              <div style={{ background: '#f8fafc', padding: '12px', borderRadius: '8px', border: '1px solid #e2e8f0', textAlign: 'center' }}>
-                <div style={{ fontSize: '20px', fontWeight: 800, color: '#0f172a' }}>{totalTasksCount}</div>
-                <div style={{ fontSize: '11px', color: '#64748b', fontWeight: 600 }}>Tasks Generated</div>
-              </div>
-              <div style={{ background: '#f8fafc', padding: '12px', borderRadius: '8px', border: '1px solid #e2e8f0', textAlign: 'center' }}>
-                <div style={{ fontSize: '20px', fontWeight: 800, color: '#166534' }}>{completedTasksCount}</div>
-                <div style={{ fontSize: '11px', color: '#15803d', fontWeight: 600 }}>Completed</div>
+                {rem.status === 'Sent' ? (
+                  <span style={{ fontSize: '12px', fontWeight: 700, padding: '4px 10px', borderRadius: '6px', background: 'rgba(16,185,129,0.15)', color: '#059669' }}>
+                    ✓ Sent {rem.sent_at ? `(${rem.sent_at.slice(11, 16)})` : ''}
+                  </span>
+                ) : (
+                  <button
+                    onClick={() => handleSendReminder(rem.id)}
+                    style={{ padding: '5px 12px', borderRadius: '6px', background: '#2563eb', color: '#fff', fontSize: '12px', fontWeight: 700 }}
+                  >
+                    🚀 Send Now
+                  </button>
+                )}
               </div>
             </div>
+          ))
+        )}
+      </div>
 
-            <div style={{ background: '#eff6ff', border: '1px solid #bfdbfe', borderRadius: '10px', padding: '14px 18px', marginBottom: '16px' }}>
-              <div style={{ fontSize: '12px', fontWeight: 800, color: '#1e40af', textTransform: 'uppercase', marginBottom: '4px' }}>
-                📈 Reminder Completion Trend: 72% ➔ {completionRatePercent}%
+      {/* AI EXECUTIVE BRIEF MODAL (100% REAL DATA) */}
+      {showBriefModal && (
+        <div style={{ position: 'fixed', inset: 0, background: 'rgba(15, 23, 42, 0.6)', backdropFilter: 'blur(4px)', display: 'flex', alignItems: 'center', justifyContent: 'center', zIndex: 3500, padding: '20px' }}>
+          <div className="paper-card" style={{ maxWidth: '580px', padding: '28px', border: '1px solid #38bdf8' }}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '16px' }}>
+              <h3 className="heading-md" style={{ fontSize: '21px' }}>✨ Live AI Executive Brief</h3>
+              <button onClick={() => setShowBriefModal(false)} className="btn-outline-linen">✕</button>
+            </div>
+
+            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, 1fr)', gap: '10px', marginBottom: '16px' }}>
+              <div style={{ background: 'var(--color-surface-subtle)', padding: '12px', borderRadius: '9px', textAlign: 'center' }}>
+                <div style={{ fontSize: '22px', fontWeight: 800, color: 'var(--color-ink-black)' }}>{meetingsProcessed}</div>
+                <div style={{ fontSize: '11px', color: 'var(--color-stone)' }}>Meetings</div>
               </div>
-              <div style={{ fontSize: '13px', color: '#1e3a5f', fontWeight: 600 }}>
-                Primary Blocker: <strong>Database Recovery & Failover Spikes</strong>
+              <div style={{ background: 'var(--color-surface-subtle)', padding: '12px', borderRadius: '9px', textAlign: 'center' }}>
+                <div style={{ fontSize: '22px', fontWeight: 800, color: '#059669' }}>{completedCount}/{totalTasks}</div>
+                <div style={{ fontSize: '11px', color: 'var(--color-stone)' }}>Tasks Done</div>
+              </div>
+              <div style={{ background: 'var(--color-surface-subtle)', padding: '12px', borderRadius: '9px', textAlign: 'center' }}>
+                <div style={{ fontSize: '22px', fontWeight: 800, color: '#2563eb' }}>{avgHealth}%</div>
+                <div style={{ fontSize: '11px', color: 'var(--color-stone)' }}>Avg Health</div>
               </div>
             </div>
 
-            {/* Recommended Action with Expandable Evidence */}
-            <div style={{ background: '#fffbe8', border: '1px solid #fde68a', borderRadius: '10px', padding: '16px', marginBottom: '20px' }}>
-              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                <strong style={{ fontSize: '13px', color: '#78350f' }}>
-                  💡 Recommended Next Action: Schedule OCR Review Meeting
-                </strong>
-                <button
-                  onClick={() => setShowWhyEvidence(!showWhyEvidence)}
-                  style={{ background: '#fef3c7', border: '1px solid #f59e0b', color: '#b45309', padding: '2px 8px', borderRadius: '4px', fontSize: '11px', fontWeight: 800, cursor: 'pointer' }}
-                >
-                  {showWhyEvidence ? 'Hide Evidence' : 'Why?'}
-                </button>
-              </div>
-
-              {showWhyEvidence && (
-                <ul style={{ fontSize: '12px', color: '#92400e', marginTop: '10px', paddingLeft: '18px', margin: '10px 0 0 0', lineHeight: 1.5 }}>
-                  <li>OCR appeared in 11 meetings across past sprints</li>
-                  <li>Generated 68% of total follow-up action items</li>
-                  <li>Reminder completion increased after Tuesday morning reviews</li>
-                  <li>Deployment delayed 3 consecutive meetings due to unresolved OCR bugs</li>
-                </ul>
-              )}
+            <div style={{ background: 'var(--color-surface-subtle)', border: '1px solid var(--color-soft-linen)', borderRadius: '10px', padding: '14px', marginBottom: '14px', fontSize: '13px', color: 'var(--color-ink-black)', lineHeight: 1.55 }}>
+              {stats?.cross_meeting_recap?.status_recap_text || 'No cross-meeting summary available yet.'}
             </div>
 
-            <div style={{ fontSize: '11px', color: '#64748b', borderTop: '1px solid #e2e8f0', paddingTop: '12px', display: 'flex', justifyContent: 'space-between' }}>
-              <span>Generated using {meetingsProcessed} meetings • {totalTasksCount} action items • 127 linked entities</span>
-              <span>Generated 2s ago</span>
-            </div>
+            {(stats?.cross_meeting_recap?.ai_insights || []).length > 0 && (
+              <ul style={{ paddingLeft: '18px', fontSize: '13px', color: 'var(--color-ink-black)', lineHeight: 1.6, marginBottom: '16px' }}>
+                {stats!.cross_meeting_recap.ai_insights.map((ins, i) => <li key={i}>{ins}</li>)}
+              </ul>
+            )}
+
+            <button
+              onClick={async () => {
+                const txt = `SmartMeet AI Executive Brief\n${stats?.cross_meeting_recap?.status_recap_text || ''}\n\nInsights:\n` +
+                  (stats?.cross_meeting_recap?.ai_insights || []).map((i) => `- ${i}`).join('\n');
+                await navigator.clipboard.writeText(txt);
+                onNotify('success', 'Executive Brief Copied');
+              }}
+              className="btn-primary-dark"
+              style={{ width: '100%', justifyContent: 'center' }}
+            >
+              📋 Copy Brief to Clipboard
+            </button>
           </div>
         </div>
       )}

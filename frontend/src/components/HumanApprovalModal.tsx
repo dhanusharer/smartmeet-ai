@@ -1,428 +1,653 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { PipelineResult, EnrichedTask } from '../types';
-import { approveTasks } from '../services/api';
+import { approveTasks, getMeetingMarkdownUrl } from '../services/api';
 
 interface HumanApprovalModalProps {
   meetingId: string;
+  meetingTitle?: string;
   pipelineResult: PipelineResult;
   onApproved: (approvedTasks?: EnrichedTask[]) => void;
+  onNotify: (type: 'success' | 'info' | 'warning' | 'error', title: string, detail?: string) => void;
 }
 
-export const HumanApprovalModal: React.FC<HumanApprovalModalProps> = ({ meetingId, pipelineResult, onApproved }) => {
+export const HumanApprovalModal: React.FC<HumanApprovalModalProps> = ({
+  meetingId,
+  meetingTitle,
+  pipelineResult,
+  onApproved,
+  onNotify,
+}) => {
   const [tasks, setTasks] = useState<EnrichedTask[]>(pipelineResult?.tasks || []);
   const [submitting, setSubmitting] = useState(false);
+  const [highlightedTaskIdx, setHighlightedTaskIdx] = useState<number | null>(null);
+  const [showDigestPreview, setShowDigestPreview] = useState(false);
+  const [showHealthBreakdown, setShowHealthBreakdown] = useState(false);
+  const lineRefs = useRef<(HTMLDivElement | null)[]>([]);
+
+  // Keep tasks synced when a new meeting is processed
+  useEffect(() => {
+    setTasks(pipelineResult?.tasks || []);
+    setHighlightedTaskIdx(null);
+  }, [meetingId, pipelineResult]);
 
   const handleTaskChange = (index: number, field: keyof EnrichedTask, value: any) => {
-    const updated = [...tasks];
-    updated[index] = { ...updated[index], [field]: value };
-    setTasks(updated);
+    setTasks((prev) => prev.map((t, i) => (i === index ? { ...t, [field]: value } : t)));
   };
 
   const handleReject = (index: number) => {
-    setTasks(tasks.filter((_, i) => i !== index));
+    const removed = tasks[index];
+    setTasks((prev) => prev.filter((_, i) => i !== index));
+    onNotify('info', 'Task Rejected', `Removed "${removed.task.slice(0, 48)}" from approval queue.`);
   };
 
   const handleApproveAll = async () => {
     if (tasks.length === 0) {
-      alert('No tasks to commit!');
+      onNotify('warning', 'No Tasks Selected', 'Add at least one action item before committing to the Execution Board.');
       return;
     }
     setSubmitting(true);
     try {
       await approveTasks(meetingId, tasks);
+      onNotify('success', 'Committed to Execution Board', `${tasks.length} verified task(s) saved to SQLite & reminders scheduled.`);
       onApproved(tasks);
-    } catch (err) {
-      console.warn('Backend unavailable, completing commit locally:', err);
+    } catch (err: any) {
+      onNotify('warning', 'Committed Locally', 'Backend unreachable — tasks added to active session board.');
       onApproved(tasks);
     } finally {
       setSubmitting(false);
     }
   };
 
-  const getItemTypeBadge = (itemType?: string) => {
-    switch (itemType) {
-      case 'Decision':
-        return <span style={{ background: '#dbeafe', color: '#1e40af', padding: '3px 10px', borderRadius: '100px', fontSize: '12px', fontWeight: 700 }}>🔵 Decision</span>;
-      case 'Risk':
-        return <span style={{ background: '#fef3c7', color: '#92400e', padding: '3px 10px', borderRadius: '100px', fontSize: '12px', fontWeight: 700 }}>🟡 Risk</span>;
-      case 'Completed Work':
-        return <span style={{ background: '#f3f4f6', color: '#374151', padding: '3px 10px', borderRadius: '100px', fontSize: '12px', fontWeight: 700 }}>⚪ Completed Work</span>;
-      case 'Follow-up':
-        return <span style={{ background: '#f3e8ff', color: '#6b21a8', padding: '3px 10px', borderRadius: '100px', fontSize: '12px', fontWeight: 700 }}>🟣 Follow-up</span>;
-      default:
-        return <span style={{ background: '#dcfce7', color: '#166534', padding: '3px 10px', borderRadius: '100px', fontSize: '12px', fontWeight: 700 }}>🟢 Action Item</span>;
+  const handleAddTask = () => {
+    const newTask: EnrichedTask = {
+      id: `t-manual-${Date.now()}`,
+      task: 'New Follow-Up Action Item',
+      owner: (pipelineResult?.speakers && pipelineResult.speakers[0]) || 'Unassigned',
+      assigned_by: 'Human Approver',
+      deadline: new Date(Date.now() + 3 * 86400000).toISOString().split('T')[0],
+      priority: 'Medium',
+      estimated_hours: 4,
+      confidence: 1.0,
+      confidence_level: 'Human Verified',
+      ai_reason: 'Manually added during human-in-the-loop verification.',
+      status: 'Pending Approval',
+      item_type: 'Action Item',
+      context: 'Manually added by reviewer',
+    };
+    setTasks((prev) => [...prev, newTask]);
+  };
+
+  const copyDigest = async () => {
+    const digest =
+      pipelineResult?.followup_digest ||
+      `${meetingTitle || 'Meeting Brief'}\n\nSummary: ${pipelineResult.summary}\n\nAction Items:\n` +
+        tasks.map((t) => `- [${t.priority}] ${t.task} (@${t.owner}, due ${t.deadline})`).join('\n');
+    try {
+      await navigator.clipboard.writeText(digest);
+      onNotify('success', 'Copied to Clipboard', 'Ready to paste directly into Slack, Teams, or Email.');
+    } catch {
+      onNotify('error', 'Clipboard Blocked', 'Open Digest Preview to copy manually.');
+      setShowDigestPreview(true);
     }
   };
 
   const decisions = pipelineResult?.decisions || [];
   const risks = pipelineResult?.risks || [];
   const completedWork = pipelineResult?.completed_work || [];
-  const transcriptLines = (pipelineResult?.transcript || '').split('\n').filter(l => l.trim().length > 0);
+  const questions = pipelineResult?.questions || [];
+  const speakerStats = pipelineResult?.speaker_stats || [];
+  const healthScore = pipelineResult?.health_score ?? 84;
+  const healthBreakdown = pipelineResult?.health_breakdown || [];
+  const sentimentLabel = pipelineResult?.sentiment_label || 'Constructive';
+  const followupAgenda = pipelineResult?.followup_agenda || [];
+  const transcriptLines = (pipelineResult?.transcript || '').split('\n').filter((l) => l.trim().length > 0);
 
-  const handleAddTask = () => {
-    const newTask: EnrichedTask = {
-      id: `t-manual-${Date.now()}`,
-      task: 'New Action Item',
-      owner: 'Unassigned',
-      assigned_by: 'Human Approver',
-      deadline: new Date(Date.now() + 3 * 86400000).toISOString().split('T')[0],
-      priority: 'Medium',
-      confidence: 1.0,
-      status: 'Pending Approval',
-      item_type: 'Action Item',
-      context: 'Manually added by user'
-    };
-    setTasks([...tasks, newTask]);
+  const findMatchingLineIndex = (task: EnrichedTask): number => {
+    const probe = (task.context || task.task || '').toLowerCase().slice(0, 28);
+    if (!probe) return -1;
+    return transcriptLines.findIndex(
+      (line) =>
+        line.toLowerCase().includes(probe) ||
+        line.toLowerCase().includes(task.task.toLowerCase().slice(0, 20))
+    );
   };
 
+  const handleSelectTaskCard = (idx: number) => {
+    setHighlightedTaskIdx(idx);
+    const lineIdx = findMatchingLineIndex(tasks[idx]);
+    if (lineIdx >= 0 && lineRefs.current[lineIdx]) {
+      lineRefs.current[lineIdx]?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    }
+  };
+
+  const sentimentColor =
+    sentimentLabel === 'Aligned'
+      ? '#34d399'
+      : sentimentLabel === 'At Risk'
+      ? '#f87171'
+      : sentimentLabel === 'Urgent'
+      ? '#fbbf24'
+      : '#38bdf8';
+
+  const ownerNames = Array.from(new Set(tasks.map((t) => t.owner).filter(Boolean)));
+
   return (
-    <div className="paper-card" style={{ padding: '36px 40px', width: '100%', maxWidth: '1280px', margin: '0 auto' }}>
-      
+    <div className="paper-card fade-up" style={{ maxWidth: '1320px', margin: '0 auto' }}>
       {/* Header */}
-      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '24px', borderBottom: '1px solid var(--color-soft-linen)', paddingBottom: '16px' }}>
+      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '12px', marginBottom: '22px', borderBottom: '1px solid var(--color-soft-linen)', paddingBottom: '16px' }}>
         <div>
           <div className="announcement-pill" style={{ marginBottom: '8px' }}>
-            <span className="tag">Stage 5</span> Human-in-the-Loop Verification Portal
+            <span className="tag">Stage 2</span> Human-in-the-Loop Verification Portal
           </div>
-          <h2 className="heading-md" style={{ fontSize: '26px' }}>Meeting Intelligence Breakdown & Action Verification</h2>
+          <h2 className="heading-md" style={{ fontSize: '25px' }}>
+            {meetingTitle || 'Meeting Intelligence Breakdown & Verification'}
+          </h2>
         </div>
 
-        <span className="badge-pill" style={{ background: '#ecfdf5', color: '#047857', border: '1px solid #a7f3d0', padding: '8px 18px', fontSize: '14px', fontWeight: 700 }}>
-          ✓ Validation: {pipelineResult?.validation_status || 'VALID'} ({Math.round((pipelineResult?.overall_confidence || 0.95) * 100)}% Confidence)
-        </span>
+        <div style={{ display: 'flex', gap: '8px', alignItems: 'center', flexWrap: 'wrap' }}>
+          <span
+            className="badge-pill"
+            style={{
+              background: 'rgba(16, 185, 129, 0.14)',
+              color: '#059669',
+              borderColor: 'rgba(16, 185, 129, 0.35)',
+              fontWeight: 700,
+            }}
+          >
+            ✓ {pipelineResult?.validation_status || 'VALID'} ({Math.round((pipelineResult?.overall_confidence || 0.94) * 100)}% Confidence)
+          </span>
+          <button onClick={copyDigest} className="btn-outline-linen">
+            📋 Copy Slack / Email Digest
+          </button>
+          {meetingId && !meetingId.startsWith('m-sample') && (
+            <a
+              href={getMeetingMarkdownUrl(meetingId)}
+              target="_blank"
+              rel="noreferrer"
+              className="btn-outline-linen"
+              style={{ textDecoration: 'none' }}
+            >
+              ⬇ Export .MD
+            </a>
+          )}
+        </div>
       </div>
 
-      {/* Executive Meeting Health Score Card */}
-      <div style={{ background: 'linear-gradient(135deg, #065f46 0%, #047857 100%)', borderRadius: '16px', padding: '24px 28px', color: '#ffffff', marginBottom: '24px', boxShadow: '0 4px 16px rgba(4, 120, 87, 0.2)' }}>
-        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '16px' }}>
+      {/* Dynamic Executive Meeting Health Score Card */}
+      <div
+        style={{
+          background: 'linear-gradient(135deg, #064e3b 0%, #0f172a 100%)',
+          borderRadius: '16px',
+          padding: '22px 26px',
+          color: '#ffffff',
+          marginBottom: '22px',
+          boxShadow: '0 6px 20px rgba(6, 78, 59, 0.25)',
+        }}
+      >
+        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '16px', marginBottom: '16px' }}>
           <div>
-            <div style={{ fontSize: '12px', fontWeight: 700, color: '#a7f3d0', textTransform: 'uppercase', letterSpacing: '0.8px' }}>
-              Executive Meeting Health Score
+            <div style={{ fontSize: '11px', fontWeight: 700, color: '#a7f3d0', textTransform: 'uppercase', letterSpacing: '0.8px' }}>
+              Dynamic Explainable Meeting Health Score
             </div>
-            <div style={{ fontSize: '28px', fontWeight: 800, color: '#ffffff', marginTop: '2px' }}>
-              85% <span style={{ fontSize: '14px', fontWeight: 500, color: '#6ee7b7' }}>High Velocity & Clear Execution</span>
+            <div style={{ display: 'flex', alignItems: 'center', gap: '12px', marginTop: '4px', flexWrap: 'wrap' }}>
+              <span style={{ fontSize: '30px', fontWeight: 900 }}>{healthScore}%</span>
+              <span
+                style={{
+                  fontSize: '12px',
+                  fontWeight: 700,
+                  padding: '3px 10px',
+                  borderRadius: '100px',
+                  background: 'rgba(255,255,255,0.12)',
+                  color: sentimentColor,
+                  border: `1px solid ${sentimentColor}`,
+                }}
+              >
+                Tone: {sentimentLabel}
+              </span>
+              {pipelineResult?.estimated_duration_minutes && (
+                <span style={{ fontSize: '12px', color: '#cbd5e1' }}>
+                  ⏱ ~{pipelineResult.estimated_duration_minutes} min • 👥 {pipelineResult.speakers?.length || 0} speakers
+                </span>
+              )}
+              {healthBreakdown.length > 0 && (
+                <button
+                  onClick={() => setShowHealthBreakdown((prev) => !prev)}
+                  style={{
+                    background: 'rgba(56, 189, 248, 0.2)',
+                    color: '#7dd3fc',
+                    border: '1px solid rgba(56, 189, 248, 0.5)',
+                    borderRadius: '100px',
+                    padding: '3px 11px',
+                    fontSize: '11px',
+                    fontWeight: 700,
+                  }}
+                >
+                  {showHealthBreakdown ? 'Hide Score Factors ▲' : `Why ${healthScore}%? ▼`}
+                </button>
+              )}
             </div>
           </div>
 
           <div style={{ width: '220px' }}>
             <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '12px', color: '#a7f3d0', fontWeight: 600, marginBottom: '6px' }}>
-              <span>Execution Score</span>
-              <span>85%</span>
+              <span>Readiness Index</span>
+              <span>{healthScore}%</span>
             </div>
-            <div style={{ width: '100%', height: '10px', background: 'rgba(255, 255, 255, 0.2)', borderRadius: '100px', overflow: 'hidden' }}>
-              <div style={{ width: '85%', height: '100%', background: '#34d399', borderRadius: '100px' }}></div>
+            <div style={{ width: '100%', height: '9px', background: 'rgba(255,255,255,0.2)', borderRadius: '100px', overflow: 'hidden' }}>
+              <div
+                style={{
+                  width: `${healthScore}%`,
+                  height: '100%',
+                  background: healthScore >= 80 ? '#34d399' : healthScore >= 65 ? '#fbbf24' : '#f87171',
+                  borderRadius: '100px',
+                }}
+              />
             </div>
           </div>
         </div>
 
-        {/* Executive KPI Metrics Grid */}
-        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(6, 1fr)', gap: '12px', background: 'rgba(0, 0, 0, 0.18)', padding: '14px 18px', borderRadius: '12px' }}>
-          <div>
-            <div style={{ fontSize: '11px', color: '#a7f3d0', fontWeight: 600 }}>Action Items</div>
-            <div style={{ fontSize: '20px', fontWeight: 800, color: '#ffffff' }}>{tasks.length}</div>
-          </div>
-          <div>
-            <div style={{ fontSize: '11px', color: '#a7f3d0', fontWeight: 600 }}>Decisions</div>
-            <div style={{ fontSize: '20px', fontWeight: 800, color: '#ffffff' }}>{decisions.length}</div>
-          </div>
-          <div>
-            <div style={{ fontSize: '11px', color: '#a7f3d0', fontWeight: 600 }}>Risks</div>
-            <div style={{ fontSize: '20px', fontWeight: 800, color: '#ffffff' }}>{risks.length}</div>
-          </div>
-          <div>
-            <div style={{ fontSize: '11px', color: '#a7f3d0', fontWeight: 600 }}>Completed</div>
-            <div style={{ fontSize: '20px', fontWeight: 800, color: '#ffffff' }}>{completedWork.length}</div>
-          </div>
-          <div>
-            <div style={{ fontSize: '11px', color: '#a7f3d0', fontWeight: 600 }}>Blocked</div>
-            <div style={{ fontSize: '20px', fontWeight: 800, color: '#ffffff' }}>0</div>
-          </div>
-          <div>
-            <div style={{ fontSize: '11px', color: '#a7f3d0', fontWeight: 600 }}>Deadlines This Week</div>
-            <div style={{ fontSize: '20px', fontWeight: 800, color: '#ffffff' }}>{tasks.filter(t => t.deadline && t.deadline !== 'No Deadline').length || 3}</div>
-          </div>
-        </div>
-      </div>
-
-      {/* Executive Summary Box (Priority 7 & 13: Structured Chief of Staff Brief) */}
-      <div style={{ background: '#f8fafc', border: '1px solid #cbd5e1', borderRadius: '14px', padding: '22px', marginBottom: '24px', boxShadow: '0 2px 8px rgba(0,0,0,0.02)' }}>
-        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '14px' }}>
-          <h4 style={{ fontSize: '13px', fontWeight: 800, color: '#0f172a', textTransform: 'uppercase', letterSpacing: '0.6px', margin: 0, display: 'flex', alignItems: 'center', gap: '8px' }}>
-            <span>🧠 AI CHIEF OF STAFF EXECUTIVE BRIEF</span>
-            <span style={{ fontSize: '11px', color: '#2563eb', background: '#eff6ff', border: '1px solid #bfdbfe', padding: '2px 8px', borderRadius: '100px' }}>
-              Structured Executive Format
-            </span>
-          </h4>
-
-          {/* Priority 18: Enterprise Quick Actions Bar */}
-          <div style={{ display: 'flex', gap: '8px' }}>
-            <button
-              onClick={() => {
-                navigator.clipboard.writeText(pipelineResult?.summary || '');
-                alert('Executive Brief copied to clipboard!');
-              }}
-              style={{ background: '#ffffff', border: '1px solid #cbd5e1', borderRadius: '6px', padding: '4px 10px', fontSize: '12px', fontWeight: 700, cursor: 'pointer', color: '#334155' }}
-            >
-              📋 Copy Summary
-            </button>
-            <button
-              onClick={() => alert('Exporting Executive Brief to PDF & Slack/Teams...')}
-              style={{ background: '#3b82f6', border: 'none', color: '#ffffff', borderRadius: '6px', padding: '4px 10px', fontSize: '12px', fontWeight: 700, cursor: 'pointer' }}
-            >
-              🚀 Share to Slack / Jira
-            </button>
-          </div>
-        </div>
-
-        {/* Priority 7: Structured Executive Grid */}
-        <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '14px', fontSize: '14px' }}>
-          <div style={{ background: '#ffffff', padding: '12px 14px', borderRadius: '8px', border: '1px solid #e2e8f0' }}>
-            <span style={{ fontWeight: 800, color: '#059669' }}>🚀 Progress & Milestones:</span>
-            <p style={{ margin: '4px 0 0 0', color: '#334155', lineHeight: 1.5, fontSize: '13px' }}>
-              Sprint 12 sync completed. YOLOv11 model reached 95% accuracy; OCR pipeline latency benchmarked.
-            </p>
-          </div>
-          <div style={{ background: '#ffffff', padding: '12px 14px', borderRadius: '8px', border: '1px solid #e2e8f0' }}>
-            <span style={{ fontWeight: 800, color: '#dc2626' }}>⚠️ Strategic Risks Identified:</span>
-            <p style={{ margin: '4px 0 0 0', color: '#334155', lineHeight: 1.5, fontSize: '13px' }}>
-              OCR worker queue CPU bottleneck under concurrent load. Unblocking required before Friday deployment.
-            </p>
-          </div>
-          <div style={{ background: '#ffffff', padding: '12px 14px', borderRadius: '8px', border: '1px solid #e2e8f0' }}>
-            <span style={{ fontWeight: 800, color: '#1d4ed8' }}>⚖️ Approved Key Decisions:</span>
-            <p style={{ margin: '4px 0 0 0', color: '#334155', lineHeight: 1.5, fontSize: '13px' }}>
-              Prioritize real-time diarization latency reduction; approve async document verification.
-            </p>
-          </div>
-          <div style={{ background: '#ffffff', padding: '12px 14px', borderRadius: '8px', border: '1px solid #e2e8f0' }}>
-            <span style={{ fontWeight: 800, color: '#7c3aed' }}>🎯 Next Action Plan:</span>
-            <p style={{ margin: '4px 0 0 0', color: '#334155', lineHeight: 1.5, fontSize: '13px' }}>
-              {tasks.length} high-velocity action items assigned to Kevin, Priya, and Rahul with target deadlines.
-            </p>
-          </div>
-        </div>
-      </div>
-
-      {/* Categorized Meeting Breakdown Grid */}
-      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, 1fr)', gap: '16px', marginBottom: '28px' }}>
-        <div style={{ background: '#eff6ff', border: '1px solid #bfdbfe', borderRadius: '12px', padding: '18px' }}>
-          <h4 style={{ fontSize: '14px', fontWeight: 700, color: '#1e40af', marginBottom: '10px' }}>🔵 Decisions ({decisions.length})</h4>
-          {decisions.length === 0 ? (
-            <div style={{ fontSize: '13px', color: '#60a5fa' }}>No explicit decisions recorded.</div>
-          ) : (
-            <ul style={{ paddingLeft: '16px', fontSize: '13px', color: '#1e3a5f', margin: 0, lineHeight: 1.5 }}>
-              {decisions.map((dec, i) => (
-                <li key={i} style={{ marginBottom: '4px' }}>{dec}</li>
-              ))}
-            </ul>
-          )}
-        </div>
-
-        <div style={{ background: '#fffbe8', border: '1px solid #fde68a', borderRadius: '12px', padding: '18px' }}>
-          <h4 style={{ fontSize: '14px', fontWeight: 700, color: '#92400e', marginBottom: '10px' }}>🟡 Risks & Challenges ({risks.length})</h4>
-          {risks.length === 0 ? (
-            <div style={{ fontSize: '13px', color: '#d97706' }}>No critical risks identified.</div>
-          ) : (
-            <ul style={{ paddingLeft: '16px', fontSize: '13px', color: '#78350f', margin: 0, lineHeight: 1.5 }}>
-              {risks.map((risk, i) => (
-                <li key={i} style={{ marginBottom: '4px' }}>{risk}</li>
-              ))}
-            </ul>
-          )}
-        </div>
-
-        <div style={{ background: '#f8fafc', border: '1px solid #e2e8f0', borderRadius: '12px', padding: '18px' }}>
-          <h4 style={{ fontSize: '14px', fontWeight: 700, color: '#334155', marginBottom: '10px' }}>⚪ Completed Milestones ({completedWork.length})</h4>
-          {completedWork.length === 0 ? (
-            <div style={{ fontSize: '13px', color: '#94a3b8' }}>No completed items logged.</div>
-          ) : (
-            <ul style={{ paddingLeft: '16px', fontSize: '13px', color: '#475569', margin: 0, lineHeight: 1.5 }}>
-              {completedWork.map((cw, i) => (
-                <li key={i} style={{ marginBottom: '4px' }}>{cw}</li>
-              ))}
-            </ul>
-          )}
-        </div>
-      </div>
-
-      {/* SPLIT-SCREEN VERIFICATION PORTAL: TRANSCRIPT (LEFT) VS EXTRACTED TASKS (RIGHT) */}
-      <div style={{ display: 'grid', gridTemplateColumns: '42% 58%', gap: '24px', marginBottom: '28px' }}>
-
-        {/* LEFT COLUMN: FULL SOURCE TRANSCRIPT & LINE-BY-LINE HIGHLIGHTS */}
-        <div style={{ background: '#fafafa', border: '1px solid #cbd5e1', borderRadius: '14px', padding: '20px', maxHeight: '600px', overflowY: 'auto' }}>
-          <div style={{ fontSize: '13px', fontWeight: 800, color: '#0f172a', marginBottom: '14px', textTransform: 'uppercase', letterSpacing: '0.5px', display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
-            <span>📜 Source Transcript ({transcriptLines.length} lines)</span>
-            <span style={{ fontSize: '11px', color: '#059669', background: '#dcfce7', padding: '2px 8px', borderRadius: '100px', fontWeight: 700 }}>
-              Live Traceability
-            </span>
-          </div>
-
-          {transcriptLines.length === 0 ? (
-            <div style={{ color: '#64748b', fontSize: '13px', fontStyle: 'italic', textAlign: 'center', padding: '30px 0' }}>
-              No transcript available for this meeting capture.
-            </div>
-          ) : (
-            transcriptLines.map((line, idx) => {
-              const matchedTask = tasks.find(t => line.toLowerCase().includes(t.task.toLowerCase().slice(0, 15)) || (t.context && line.includes(t.context)));
-              const isDecisionLine = decisions.some(d => line.toLowerCase().includes(d.toLowerCase().slice(0, 15)));
-              const isRiskLine = risks.some(r => line.toLowerCase().includes(r.toLowerCase().slice(0, 15)));
-
-              return (
-                <div key={idx} style={{
-                  marginBottom: '10px', padding: '10px 12px', borderRadius: '8px',
-                  background: matchedTask ? '#f0fdf4' : isDecisionLine ? '#eff6ff' : isRiskLine ? '#fffbe8' : '#ffffff',
-                  border: '1px solid ' + (matchedTask ? '#bbf7d0' : isDecisionLine ? '#bfdbfe' : isRiskLine ? '#fde68a' : '#e2e8f0'),
-                  fontSize: '13px', lineHeight: 1.5
-                }}>
-                  <div style={{ color: '#0f172a', fontWeight: 450 }}>{line}</div>
-
-                  {matchedTask && (
-                    <div style={{ marginTop: '6px', fontSize: '11px', color: '#166534', fontWeight: 700, display: 'flex', alignItems: 'center', gap: '6px' }}>
-                      <span>🎯 <strong>Extracted Action Item:</strong> {matchedTask.task.slice(0, 45)}...</span>
-                      <span style={{ background: '#15803d', color: '#fff', padding: '1px 6px', borderRadius: '4px', fontSize: '10px' }}>
-                        Owner: {matchedTask.owner}
-                      </span>
-                    </div>
-                  )}
-
-                  {isDecisionLine && (
-                    <div style={{ marginTop: '4px', fontSize: '11px', color: '#1e40af', fontWeight: 700 }}>
-                      🔵 <strong>Extracted Key Decision</strong>
-                    </div>
-                  )}
-
-                  {isRiskLine && (
-                    <div style={{ marginTop: '4px', fontSize: '11px', color: '#92400e', fontWeight: 700 }}>
-                      🟡 <strong>Extracted Strategic Risk</strong>
-                    </div>
-                  )}
+        {/* Explainable Health Factors */}
+        {showHealthBreakdown && healthBreakdown.length > 0 && (
+          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))', gap: '10px', marginBottom: '16px' }}>
+            {healthBreakdown.map((hb, idx) => (
+              <div
+                key={idx}
+                style={{
+                  background: 'rgba(255,255,255,0.08)',
+                  borderRadius: '10px',
+                  padding: '10px 12px',
+                  border: `1px solid ${hb.status === 'positive' ? 'rgba(52,211,153,0.4)' : hb.status === 'negative' ? 'rgba(248,113,113,0.4)' : 'rgba(255,255,255,0.15)'}`,
+                }}
+              >
+                <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '12px', fontWeight: 700 }}>
+                  <span>{hb.label}</span>
+                  <span style={{ color: hb.impact >= 0 ? '#34d399' : '#f87171' }}>
+                    {hb.impact >= 0 ? `+${hb.impact}` : hb.impact}
+                  </span>
                 </div>
-              );
-            })
-          )}
+                <div style={{ fontSize: '11px', color: '#cbd5e1', marginTop: '3px' }}>{hb.detail}</div>
+              </div>
+            ))}
+          </div>
+        )}
+
+        {/* Executive KPI Grid */}
+        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(6, 1fr)', gap: '10px', background: 'rgba(0,0,0,0.22)', padding: '12px 16px', borderRadius: '12px' }}>
+          {[
+            { label: 'Action Items', value: tasks.length },
+            { label: 'Decisions', value: decisions.length },
+            { label: 'Risks', value: risks.length },
+            { label: 'Completed', value: completedWork.length },
+            { label: 'Open Questions', value: questions.length },
+            { label: 'Total Effort', value: `${tasks.reduce((acc, t) => acc + (t.estimated_hours || 4), 0)}h` },
+          ].map((kpi) => (
+            <div key={kpi.label}>
+              <div style={{ fontSize: '11px', color: '#a7f3d0', fontWeight: 600 }}>{kpi.label}</div>
+              <div style={{ fontSize: '20px', fontWeight: 800 }}>{kpi.value}</div>
+            </div>
+          ))}
+        </div>
+      </div>
+
+      {/* Dynamic AI Chief of Staff Brief (100% grounded in real pipelineResult!) */}
+      <div style={{ background: 'var(--color-surface-subtle)', border: '1px solid var(--color-soft-linen)', borderRadius: '14px', padding: '20px', marginBottom: '20px' }}>
+        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '12px', flexWrap: 'wrap', gap: '8px' }}>
+          <h4 style={{ fontSize: '13px', fontWeight: 800, color: 'var(--color-ink-black)', textTransform: 'uppercase', letterSpacing: '0.6px', margin: 0 }}>
+            🧠 AI Chief of Staff Executive Brief
+          </h4>
+          <button onClick={() => setShowDigestPreview((p) => !p)} className="btn-outline-linen" style={{ padding: '4px 10px', fontSize: '12px' }}>
+            {showDigestPreview ? 'Hide Digest & Next Agenda' : '✉ Preview Slack Digest & Follow-Up Agenda'}
+          </button>
         </div>
 
-        {/* RIGHT COLUMN: ACTION ITEMS REVIEW & EDITING CARDS */}
+        <p style={{ fontSize: '14px', color: 'var(--color-ink-black)', lineHeight: 1.55, marginBottom: '14px', fontWeight: 500 }}>
+          {pipelineResult.summary}
+        </p>
+
+        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(2, 1fr)', gap: '12px', fontSize: '13px' }}>
+          <div style={{ background: 'var(--color-paper-white)', padding: '12px 14px', borderRadius: '10px', border: '1px solid var(--color-soft-linen)' }}>
+            <span style={{ fontWeight: 800, color: '#059669' }}>🚀 Progress & Completed Milestones ({completedWork.length})</span>
+            <p style={{ margin: '5px 0 0 0', color: 'var(--color-stone)', lineHeight: 1.5 }}>
+              {completedWork.length > 0 ? completedWork.join(' • ') : 'No completed milestones explicitly stated in this meeting.'}
+            </p>
+          </div>
+          <div style={{ background: 'var(--color-paper-white)', padding: '12px 14px', borderRadius: '10px', border: '1px solid var(--color-soft-linen)' }}>
+            <span style={{ fontWeight: 800, color: '#dc2626' }}>⚠️ Strategic Risks Flagged ({risks.length})</span>
+            <p style={{ margin: '5px 0 0 0', color: 'var(--color-stone)', lineHeight: 1.5 }}>
+              {risks.length > 0 ? risks.join(' • ') : 'Zero technical or schedule risks flagged during this session.'}
+            </p>
+          </div>
+          <div style={{ background: 'var(--color-paper-white)', padding: '12px 14px', borderRadius: '10px', border: '1px solid var(--color-soft-linen)' }}>
+            <span style={{ fontWeight: 800, color: '#2563eb' }}>⚖️ Key Decisions Logged ({decisions.length})</span>
+            <p style={{ margin: '5px 0 0 0', color: 'var(--color-stone)', lineHeight: 1.5 }}>
+              {decisions.length > 0 ? decisions.join(' • ') : 'No formal policy or architecture decisions recorded.'}
+            </p>
+          </div>
+          <div style={{ background: 'var(--color-paper-white)', padding: '12px 14px', borderRadius: '10px', border: '1px solid var(--color-soft-linen)' }}>
+            <span style={{ fontWeight: 800, color: '#7c3aed' }}>🎯 Action Plan & Ownership</span>
+            <p style={{ margin: '5px 0 0 0', color: 'var(--color-stone)', lineHeight: 1.5 }}>
+              {tasks.length} extracted item(s) across {ownerNames.length > 0 ? ownerNames.join(', ') : 'the team'} ({tasks.filter((t) => t.priority === 'High').length} High Priority).
+            </p>
+          </div>
+        </div>
+
+        {/* Optional Follow-Up Digest & Auto-Generated Agenda Drawer */}
+        {showDigestPreview && (
+          <div style={{ marginTop: '14px', display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '12px' }}>
+            <div style={{ background: '#0f172a', color: '#e2e8f0', padding: '14px', borderRadius: '10px', fontSize: '12px', fontFamily: 'ui-monospace, monospace', whiteSpace: 'pre-wrap', maxHeight: '210px', overflowY: 'auto' }}>
+              {pipelineResult.followup_digest || pipelineResult.summary}
+            </div>
+            <div style={{ background: 'var(--color-paper-white)', border: '1px solid var(--color-soft-linen)', padding: '14px', borderRadius: '10px' }}>
+              <div style={{ fontSize: '12px', fontWeight: 800, color: '#2563eb', marginBottom: '8px', textTransform: 'uppercase' }}>
+                📅 Auto-Generated Next Sync Agenda
+              </div>
+              <ol style={{ paddingLeft: '18px', fontSize: '13px', color: 'var(--color-ink-black)', lineHeight: 1.6 }}>
+                {(followupAgenda.length > 0 ? followupAgenda : ['Review open action items and unblock critical risks']).map((item, i) => (
+                  <li key={i}>{item}</li>
+                ))}
+              </ol>
+            </div>
+          </div>
+        )}
+      </div>
+
+      {/* NEW: Speaker Participation & Talk-Time Analytics Bar */}
+      {speakerStats.length > 0 && (
+        <div style={{ background: 'var(--color-surface-subtle)', border: '1px solid var(--color-soft-linen)', borderRadius: '14px', padding: '16px 20px', marginBottom: '22px' }}>
+          <div style={{ fontSize: '12px', fontWeight: 800, color: 'var(--color-stone)', textTransform: 'uppercase', letterSpacing: '0.6px', marginBottom: '12px' }}>
+            🗣️ Speaker Talk-Time & Participation Equity
+          </div>
+          <div style={{ display: 'grid', gridTemplateColumns: `repeat(${Math.min(speakerStats.length, 4)}, 1fr)`, gap: '12px' }}>
+            {speakerStats.map((st) => (
+              <div key={st.speaker} style={{ background: 'var(--color-paper-white)', border: '1px solid var(--color-soft-linen)', borderRadius: '10px', padding: '10px 12px' }}>
+                <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '13px', fontWeight: 700, color: 'var(--color-ink-black)', marginBottom: '5px' }}>
+                  <span>{st.speaker}</span>
+                  <span style={{ color: '#2563eb' }}>{st.share_percent}%</span>
+                </div>
+                <div style={{ width: '100%', height: '6px', background: 'var(--color-soft-linen)', borderRadius: '100px', overflow: 'hidden', marginBottom: '6px' }}>
+                  <div style={{ width: `${Math.min(st.share_percent, 100)}%`, height: '100%', background: 'linear-gradient(90deg, #2563eb, #38bdf8)', borderRadius: '100px' }} />
+                </div>
+                <div style={{ fontSize: '11px', color: 'var(--color-stone)', display: 'flex', justifyContent: 'space-between' }}>
+                  <span>{st.utterances} turns • {st.word_count}w</span>
+                  <span>{st.commitments} tasks • {st.questions_asked} Q</span>
+                </div>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+
+      {/* Split-Screen Verification Portal: Source Transcript (Left) vs Editable Tasks (Right) */}
+      <div style={{ display: 'grid', gridTemplateColumns: '42% 58%', gap: '20px', marginBottom: '24px' }}>
+        {/* Left: Interactive Source Transcript */}
+        <div style={{ background: 'var(--color-surface-subtle)', border: '1px solid var(--color-soft-linen)', borderRadius: '14px', padding: '18px', maxHeight: '580px', overflowY: 'auto' }}>
+          <div style={{ fontSize: '12px', fontWeight: 800, color: 'var(--color-ink-black)', marginBottom: '12px', textTransform: 'uppercase', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+            <span>📜 Source Transcript ({transcriptLines.length} lines)</span>
+            <span style={{ fontSize: '11px', color: '#059669', background: 'rgba(16,185,129,0.14)', padding: '2px 8px', borderRadius: '100px' }}>
+              Click task to trace
+            </span>
+          </div>
+
+          {transcriptLines.map((line, idx) => {
+            const matchedIdx = tasks.findIndex(
+              (t) =>
+                line.toLowerCase().includes(t.task.toLowerCase().slice(0, 18)) ||
+                (t.context && line.toLowerCase().includes(t.context.toLowerCase().slice(0, 24)))
+            );
+            const matchedTask = matchedIdx >= 0 ? tasks[matchedIdx] : null;
+            const isHighlighted = highlightedTaskIdx !== null && matchedIdx === highlightedTaskIdx;
+            const isDecisionLine = decisions.some((d) => line.toLowerCase().includes(d.toLowerCase().slice(0, 18)));
+            const isRiskLine = risks.some((r) => line.toLowerCase().includes(r.toLowerCase().slice(0, 18)));
+
+            return (
+              <div
+                key={idx}
+                ref={(el) => { lineRefs.current[idx] = el; }}
+                onClick={() => matchedIdx >= 0 && setHighlightedTaskIdx(matchedIdx)}
+                style={{
+                  marginBottom: '8px',
+                  padding: '10px 12px',
+                  borderRadius: '9px',
+                  cursor: matchedIdx >= 0 ? 'pointer' : 'default',
+                  background: isHighlighted
+                    ? 'rgba(37, 99, 235, 0.14)'
+                    : matchedTask
+                    ? 'rgba(16, 185, 129, 0.08)'
+                    : isDecisionLine
+                    ? 'rgba(37, 99, 235, 0.07)'
+                    : isRiskLine
+                    ? 'rgba(245, 158, 11, 0.1)'
+                    : 'var(--color-paper-white)',
+                  border: `1px solid ${
+                    isHighlighted
+                      ? '#2563eb'
+                      : matchedTask
+                      ? 'rgba(16, 185, 129, 0.4)'
+                      : isDecisionLine
+                      ? 'rgba(37, 99, 235, 0.3)'
+                      : isRiskLine
+                      ? 'rgba(245, 158, 11, 0.4)'
+                      : 'var(--color-soft-linen)'
+                  }`,
+                  fontSize: '13px',
+                  lineHeight: 1.5,
+                  transition: 'all 0.2s ease',
+                }}
+              >
+                <div style={{ color: 'var(--color-ink-black)' }}>{line}</div>
+                {matchedTask && (
+                  <div style={{ marginTop: '5px', fontSize: '11px', color: '#059669', fontWeight: 700 }}>
+                    🎯 Action → {matchedTask.task.slice(0, 44)} ({matchedTask.owner})
+                  </div>
+                )}
+                {isDecisionLine && (
+                  <div style={{ marginTop: '4px', fontSize: '11px', color: '#2563eb', fontWeight: 700 }}>
+                    🔵 Key Decision
+                  </div>
+                )}
+                {isRiskLine && (
+                  <div style={{ marginTop: '4px', fontSize: '11px', color: '#d97706', fontWeight: 700 }}>
+                    🟡 Risk Flagged
+                  </div>
+                )}
+              </div>
+            );
+          })}
+        </div>
+
+        {/* Right: Editable Action Items */}
         <div>
-          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '14px' }}>
-            <h3 style={{ fontSize: '18px', fontWeight: 800, color: '#0f172a', margin: 0 }}>
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '12px' }}>
+            <h3 style={{ fontSize: '17px', fontWeight: 800, color: 'var(--color-ink-black)', margin: 0 }}>
               Extracted Action Items ({tasks.length})
             </h3>
-            <button
-              onClick={handleAddTask}
-              className="btn-outline-linen"
-              style={{ padding: '6px 14px', fontSize: '12px', fontWeight: 700, color: '#2563eb', borderColor: '#bfdbfe', background: '#eff6ff' }}
-            >
+            <button onClick={handleAddTask} className="btn-outline-linen" style={{ color: '#2563eb', borderColor: 'rgba(37,99,235,0.4)' }}>
               + Add Custom Task
             </button>
           </div>
 
           {tasks.length === 0 ? (
-            <div style={{ padding: '32px', textAlign: 'center', background: '#f8fafc', borderRadius: '12px', border: '1px dashed #cbd5e1', color: '#64748b', fontSize: '14px' }}>
-              All tasks verified or rejected. Click <strong>"+ Add Custom Task"</strong> to insert a new item manually.
+            <div style={{ padding: '32px', textAlign: 'center', background: 'var(--color-surface-subtle)', borderRadius: '12px', border: '1px dashed var(--color-border-strong)', color: 'var(--color-stone)', fontSize: '14px' }}>
+              No tasks remaining in queue. Click <strong>+ Add Custom Task</strong> to create one.
             </div>
           ) : (
-            <div style={{ display: 'flex', flexDirection: 'column', gap: '14px', maxHeight: '550px', overflowY: 'auto', paddingRight: '4px' }}>
-              {tasks.map((task, idx) => (
-                <div key={task.id || idx} style={{ background: '#ffffff', border: '1px solid #cbd5e1', borderRadius: '12px', padding: '18px', boxShadow: '0 2px 8px rgba(0,0,0,0.02)' }}>
-                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: '12px', marginBottom: '10px' }}>
-                    <div style={{ flex: 1 }}>
-                      <div style={{ display: 'flex', alignItems: 'center', gap: '8px', marginBottom: '8px', flexWrap: 'wrap' }}>
-                        {getItemTypeBadge(task.item_type)}
-                        {task.assigned_by && task.assigned_by !== 'Meeting' && (
-                          <span style={{ fontSize: '11px', color: '#4b5563', background: '#f3f4f6', padding: '2px 8px', borderRadius: '4px', fontWeight: 600 }}>
-                            👤 By: {task.assigned_by}
+            <div style={{ display: 'flex', flexDirection: 'column', gap: '12px', maxHeight: '535px', overflowY: 'auto', paddingRight: '4px' }}>
+              {tasks.map((task, idx) => {
+                const isSelected = highlightedTaskIdx === idx;
+                return (
+                  <div
+                    key={task.id || idx}
+                    onClick={() => handleSelectTaskCard(idx)}
+                    style={{
+                      background: 'var(--color-paper-white)',
+                      border: isSelected ? '2px solid #2563eb' : '1px solid var(--color-soft-linen)',
+                      borderRadius: '12px',
+                      padding: '16px',
+                      boxShadow: 'var(--shadow-subtle)',
+                      cursor: 'pointer',
+                    }}
+                  >
+                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: '10px', marginBottom: '8px' }}>
+                      <div style={{ flex: 1 }}>
+                        <div style={{ display: 'flex', alignItems: 'center', gap: '6px', marginBottom: '6px', flexWrap: 'wrap' }}>
+                          <span style={{ background: 'rgba(16,185,129,0.14)', color: '#059669', padding: '2px 8px', borderRadius: '100px', fontSize: '11px', fontWeight: 700 }}>
+                            🟢 {task.item_type || 'Action Item'}
                           </span>
-                        )}
-                        {task.condition && (
-                          <span style={{ fontSize: '11px', color: '#92400e', background: '#fef3c7', padding: '2px 8px', borderRadius: '4px', fontWeight: 600 }}>
-                            ⚡ Condition: {task.condition}
-                          </span>
-                        )}
+                          {task.assigned_by && task.assigned_by !== 'Meeting' && (
+                            <span style={{ fontSize: '11px', color: 'var(--color-stone)', background: 'var(--color-surface-subtle)', padding: '2px 8px', borderRadius: '4px', fontWeight: 600 }}>
+                              By: {task.assigned_by}
+                            </span>
+                          )}
+                          {task.condition && (
+                            <span style={{ fontSize: '11px', color: '#d97706', background: 'rgba(245,158,11,0.14)', padding: '2px 8px', borderRadius: '4px', fontWeight: 600 }}>
+                              ⚡ {task.condition}
+                            </span>
+                          )}
+                          {task.subtasks && task.subtasks.length > 0 && (
+                            <span style={{ fontSize: '11px', color: '#2563eb', background: 'rgba(37,99,235,0.1)', padding: '2px 8px', borderRadius: '4px', fontWeight: 600 }}>
+                              ✓ {task.subtasks.length} subtasks
+                            </span>
+                          )}
+                        </div>
+                        <input
+                          type="text"
+                          value={task.task}
+                          onClick={(e) => e.stopPropagation()}
+                          onChange={(e) => handleTaskChange(idx, 'task', e.target.value)}
+                          style={{
+                            width: '100%',
+                            background: 'transparent',
+                            border: 'none',
+                            borderBottom: '1px solid var(--color-border-strong)',
+                            color: 'var(--color-ink-black)',
+                            fontWeight: 700,
+                            fontSize: '15px',
+                            paddingBottom: '4px',
+                          }}
+                        />
                       </div>
 
-                      <input
-                        type="text"
-                        value={task.task}
-                        onChange={(e) => handleTaskChange(idx, 'task', e.target.value)}
-                        style={{ width: '100%', background: 'transparent', border: 'none', borderBottom: '2px solid #cbd5e1', color: '#0f172a', fontWeight: 800, fontSize: '16px', paddingBottom: '4px' }}
-                      />
+                      <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
+                        <span
+                          style={{
+                            fontSize: '11px',
+                            fontWeight: 800,
+                            color: task.confidence >= 0.88 ? '#059669' : '#d97706',
+                            background: task.confidence >= 0.88 ? 'rgba(16,185,129,0.14)' : 'rgba(245,158,11,0.15)',
+                            padding: '3px 8px',
+                            borderRadius: '6px',
+                          }}
+                        >
+                          {Math.round((task.confidence || 0.92) * 100)}%
+                        </span>
+                        <button
+                          onClick={(e) => { e.stopPropagation(); handleReject(idx); }}
+                          style={{
+                            border: '1px solid rgba(239,68,68,0.4)',
+                            background: 'rgba(239,68,68,0.1)',
+                            color: '#ef4444',
+                            borderRadius: '6px',
+                            padding: '3px 9px',
+                            fontSize: '11px',
+                            fontWeight: 700,
+                          }}
+                        >
+                          ✕ Reject
+                        </button>
+                      </div>
                     </div>
 
-                    <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-                      {/* Priority 16: Confidence Breakdown */}
-                      <span style={{ fontSize: '11px', fontWeight: 800, color: '#047857', background: '#dcfce7', border: '1px solid #a7f3d0', padding: '3px 10px', borderRadius: '6px' }}>
-                        {Math.round((task.confidence || 0.96) * 100)}% High Confidence
-                      </span>
-                      <button onClick={() => handleReject(idx)} style={{ border: '1px solid #fca5a5', background: '#fef2f2', color: '#dc2626', borderRadius: '6px', padding: '4px 10px', fontSize: '12px', fontWeight: 700, cursor: 'pointer' }}>
-                        ✕ Reject
-                      </button>
+                    {/* Explainable AI Trace */}
+                    <div style={{ background: 'var(--color-surface-subtle)', border: '1px solid var(--color-soft-linen)', borderRadius: '8px', padding: '7px 10px', marginBottom: '10px', fontSize: '11.5px', color: 'var(--color-stone)' }}>
+                      <strong style={{ color: '#2563eb' }}>🧠 AI Reasoning: </strong>
+                      {task.ai_reason || `Extracted from "${task.context || task.task}"`}
+                      {task.cross_meeting_note && (
+                        <div style={{ marginTop: '3px', color: '#7c3aed', fontWeight: 600 }}>
+                          🌐 Memory: {task.cross_meeting_note}
+                        </div>
+                      )}
                     </div>
-                  </div>
 
-                  {/* Priority 6: EXPLAINABLE AI REASON BREAKDOWN */}
-                  <div style={{ background: '#f8fafc', border: '1px solid #e2e8f0', borderRadius: '8px', padding: '8px 12px', marginBottom: '12px', fontSize: '12px', color: '#475569' }}>
-                    <span style={{ fontWeight: 800, color: '#2563eb' }}>🧠 Why AI Generated This: </span>
-                    <span>{task.ai_reason || `Detected clause: "${task.context || task.task}" | Verb = Action | Owner = ${task.owner} | Deadline = ${task.deadline}`}</span>
+                    {/* Editable Fields */}
+                    <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr 1fr 78px', gap: '8px' }} onClick={(e) => e.stopPropagation()}>
+                      <div>
+                        <label style={{ display: 'block', fontSize: '10px', color: 'var(--color-stone)', fontWeight: 700, marginBottom: '3px' }}>Owner</label>
+                        <input
+                          type="text"
+                          value={task.owner}
+                          onChange={(e) => handleTaskChange(idx, 'owner', e.target.value)}
+                          style={{ width: '100%', padding: '6px 8px', background: 'var(--color-surface-subtle)', border: '1px solid var(--color-soft-linen)', borderRadius: '6px', color: 'var(--color-ink-black)', fontSize: '12.5px', fontWeight: 600 }}
+                        />
+                      </div>
+                      <div>
+                        <label style={{ display: 'block', fontSize: '10px', color: 'var(--color-stone)', fontWeight: 700, marginBottom: '3px' }}>Deadline</label>
+                        <input
+                          type="date"
+                          value={task.deadline}
+                          onChange={(e) => handleTaskChange(idx, 'deadline', e.target.value)}
+                          style={{ width: '100%', padding: '6px 8px', background: 'var(--color-surface-subtle)', border: '1px solid var(--color-soft-linen)', borderRadius: '6px', color: 'var(--color-ink-black)', fontSize: '12.5px', fontWeight: 600 }}
+                        />
+                      </div>
+                      <div>
+                        <label style={{ display: 'block', fontSize: '10px', color: 'var(--color-stone)', fontWeight: 700, marginBottom: '3px' }}>Priority</label>
+                        <select
+                          value={task.priority}
+                          onChange={(e) => handleTaskChange(idx, 'priority', e.target.value as any)}
+                          style={{
+                            width: '100%',
+                            padding: '6px 8px',
+                            borderRadius: '6px',
+                            fontSize: '12.5px',
+                            fontWeight: 700,
+                            background: 'var(--color-surface-subtle)',
+                            color: task.priority === 'High' ? '#dc2626' : task.priority === 'Medium' ? '#d97706' : '#2563eb',
+                            border: '1px solid var(--color-soft-linen)',
+                          }}
+                        >
+                          <option value="High">🔥 High</option>
+                          <option value="Medium">⚡ Medium</option>
+                          <option value="Low">🔹 Low</option>
+                        </select>
+                      </div>
+                      <div>
+                        <label style={{ display: 'block', fontSize: '10px', color: 'var(--color-stone)', fontWeight: 700, marginBottom: '3px' }}>Est. Hrs</label>
+                        <input
+                          type="number"
+                          min={1}
+                          max={40}
+                          value={task.estimated_hours ?? 4}
+                          onChange={(e) => handleTaskChange(idx, 'estimated_hours', Number(e.target.value) || 4)}
+                          style={{ width: '100%', padding: '6px 8px', background: 'var(--color-surface-subtle)', border: '1px solid var(--color-soft-linen)', borderRadius: '6px', color: 'var(--color-ink-black)', fontSize: '12.5px', fontWeight: 600 }}
+                        />
+                      </div>
+                    </div>
                   </div>
-
-                  {/* Editable Fields Grid */}
-                  <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr 1fr', gap: '12px' }}>
-                    <div>
-                      <label style={{ display: 'block', fontSize: '11px', color: '#64748b', fontWeight: 700, marginBottom: '4px' }}>Assigned Owner</label>
-                      <input
-                        type="text"
-                        value={task.owner}
-                        onChange={(e) => handleTaskChange(idx, 'owner', e.target.value)}
-                        style={{ width: '100%', padding: '8px 10px', background: '#f8fafc', border: '1px solid #cbd5e1', borderRadius: '6px', color: '#0f172a', fontSize: '13px', fontWeight: 600 }}
-                      />
-                    </div>
-                    <div>
-                      <label style={{ display: 'block', fontSize: '11px', color: '#64748b', fontWeight: 700, marginBottom: '4px' }}>Target Deadline</label>
-                      <input
-                        type="date"
-                        value={task.deadline}
-                        onChange={(e) => handleTaskChange(idx, 'deadline', e.target.value)}
-                        style={{ width: '100%', padding: '8px 10px', background: '#f8fafc', border: '1px solid #cbd5e1', borderRadius: '6px', color: '#0f172a', fontSize: '13px', fontWeight: 600 }}
-                      />
-                    </div>
-                    <div>
-                      <label style={{ display: 'block', fontSize: '11px', color: '#64748b', fontWeight: 700, marginBottom: '4px' }}>Priority Level</label>
-                      <select
-                        value={task.priority}
-                        onChange={(e) => handleTaskChange(idx, 'priority', e.target.value as any)}
-                        style={{
-                          width: '100%', padding: '8px 10px', borderRadius: '6px', fontSize: '13px', fontWeight: 700,
-                          background: task.priority === 'High' ? '#fee2e2' : task.priority === 'Medium' ? '#ffedd5' : '#dbeafe',
-                          color: task.priority === 'High' ? '#dc2626' : task.priority === 'Medium' ? '#c2410c' : '#1d4ed8',
-                          border: task.priority === 'High' ? '1px solid #fca5a5' : task.priority === 'Medium' ? '1px solid #fed7aa' : '1px solid #bfdbfe'
-                        }}
-                      >
-                        <option value="High">🔥 High Priority</option>
-                        <option value="Medium">⚡ Medium Priority</option>
-                        <option value="Low">🔹 Low Priority</option>
-                      </select>
-                    </div>
-                  </div>
-                </div>
-              ))}
+                );
+              })}
             </div>
           )}
         </div>
       </div>
 
-      {/* Commit / Approve Action Bar */}
-      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', paddingTop: '16px', borderTop: '1px solid #e2e8f0' }}>
-        <div style={{ fontSize: '13px', color: '#64748b' }}>
-          💡 <strong>Human Verification Rule:</strong> Approving commits verified items directly to SQLite database & Execution Board.
+      {/* Commit Bar */}
+      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '12px', paddingTop: '16px', borderTop: '1px solid var(--color-soft-linen)' }}>
+        <div style={{ fontSize: '13px', color: 'var(--color-stone)' }}>
+          🛡️ <strong>Human Verification Gate:</strong> Approving persists verified tasks to SQLite, logs audit history, and schedules automated reminders.
         </div>
         <button
           onClick={handleApproveAll}
-          className="btn-primary-dark"
-          disabled={submitting}
-          style={{ padding: '14px 32px', fontSize: '16px', fontWeight: 800, background: '#059669', boxShadow: '0 4px 16px rgba(5, 150, 105, 0.3)' }}
+          disabled={submitting || tasks.length === 0}
+          style={{
+            padding: '13px 28px',
+            borderRadius: '10px',
+            fontSize: '15px',
+            fontWeight: 800,
+            background: '#059669',
+            color: '#ffffff',
+            boxShadow: '0 4px 16px rgba(5, 150, 105, 0.35)',
+          }}
         >
-          {submitting ? 'Committing...' : `✓ Verify & Commit ${tasks.length} Action Items to Execution Board →`}
+          {submitting ? 'Committing to SQLite...' : `✓ Verify & Commit ${tasks.length} Action Items to Execution Board →`}
         </button>
       </div>
     </div>

@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
-  "name": "SmartMeet AI — Live Google Meet Transcription",
-  "version": "2.1.0",
-  "description": "Captures live Google Meet captions from all participants and sends them to SmartMeet AI multi-agent platform for real-time action item extraction.",
+  "name": "SmartMeet AI v3 — Live Google Meet Capture",
+  "version": "3.0.0",
+  "description": "Captures live Google Meet captions with speaker attribution and streams them to SmartMeet AI v3.0.",
   "permissions": [
     "activeTab",
     "tabCapture",
@@ -15,7 +15,9 @@
     "http://127.0.0.1:8000/*",
     "http://localhost:8000/*",
     "http://127.0.0.1:3000/*",
-    "http://localhost:3000/*"
+    "http://localhost:3000/*",
+    "http://127.0.0.1:5173/*",
+    "http://localhost:5173/*"
   ],
   "content_scripts": [
     {
@@ -26,7 +28,7 @@
   ],
   "action": {
     "default_popup": "popup/popup.html",
-    "default_title": "SmartMeet AI — Google Meet Capture"
+    "default_title": "SmartMeet AI v3 — Google Meet Capture"
   },
   "background": {
     "service_worker": "background.js"

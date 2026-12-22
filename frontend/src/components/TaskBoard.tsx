@@ -1,274 +1,398 @@
-import React, { useState } from 'react';
-import { EnrichedTask } from '../types';
-import { updateTaskStatus } from '../services/api';
+import React, { useState, useMemo } from 'react';
+import { EnrichedTask, SubTask } from '../types';
+import {
+  updateTaskStatus,
+  updateTaskFields,
+  createTask,
+  deleteTask,
+  rebalanceWorkload,
+  createReminder,
+  getTasksIcsUrl,
+} from '../services/api';
 
 interface TaskBoardProps {
   tasks: EnrichedTask[];
-  onTaskUpdated: () => void;
+  onTaskUpdated: () => Promise<void> | void;
+  onNotify: (type: 'success' | 'info' | 'warning' | 'error', title: string, detail?: string) => void;
 }
 
-export const TaskBoard: React.FC<TaskBoardProps> = ({ tasks, onTaskUpdated }) => {
+export const TaskBoard: React.FC<TaskBoardProps> = ({ tasks, onTaskUpdated, onNotify }) => {
   const [viewMode, setViewMode] = useState<'kanban' | 'timeline'>('kanban');
   const [filterOwner, setFilterOwner] = useState<string>('All');
   const [filterPriority, setFilterPriority] = useState<string>('All');
   const [filterStatus, setFilterStatus] = useState<string>('All');
   const [searchQuery, setSearchQuery] = useState<string>('');
-  const [showCompleted, setShowCompleted] = useState<boolean>(false);
-  const [selectedTaskForDetails, setSelectedTaskForDetails] = useState<EnrichedTask | null>(null);
+  const [selectedTaskId, setSelectedTaskId] = useState<string | null>(null);
   const [showScoreModal, setShowScoreModal] = useState<boolean>(false);
+  const [showCreateModal, setShowCreateModal] = useState<boolean>(false);
+  const [draggedTaskId, setDraggedTaskId] = useState<string | null>(null);
+  const [dragOverCol, setDragOverCol] = useState<string | null>(null);
+  const [newSubtaskTitle, setNewSubtaskTitle] = useState<string>('');
+  const [rebalancing, setRebalancing] = useState<boolean>(false);
 
-  // Local state for interactive subtasks per task ID
-  const [taskSubtasks, setTaskSubtasks] = useState<Record<string, { id: string; label: string; done: boolean }[]>>({
-    default: [
-      { id: 'st-1', label: 'Collect training samples', done: true },
-      { id: 'st-2', label: 'Train & optimize model', done: true },
-      { id: 'st-3', label: 'Evaluate test accuracy', done: false },
-      { id: 'st-4', label: 'Deploy to staging cluster', done: false },
-    ]
+  // Create Task Modal Form
+  const [newTaskForm, setNewTaskForm] = useState({
+    task: '',
+    owner: 'Rahul',
+    deadline: new Date(Date.now() + 3 * 86400000).toISOString().split('T')[0],
+    priority: 'Medium' as 'High' | 'Medium' | 'Low',
+    estimated_hours: 4,
+    depends_on: '',
+    context: '',
   });
 
-  const toggleSubtask = (taskId: string, subtaskId: string) => {
-    setTaskSubtasks(prev => {
-      const currentList = prev[taskId] || [
-        { id: 'st-1', label: 'Collect training samples', done: true },
-        { id: 'st-2', label: 'Train & optimize model', done: true },
-        { id: 'st-3', label: 'Evaluate test accuracy', done: false },
-        { id: 'st-4', label: 'Deploy to staging cluster', done: false },
-      ];
-      const updated = currentList.map(st => st.id === subtaskId ? { ...st, done: !st.done } : st);
-      return { ...prev, [taskId]: updated };
-    });
+  const selectedTask = useMemo(
+    () => tasks.find((t) => t.id === selectedTaskId) || null,
+    [tasks, selectedTaskId]
+  );
+
+  const todayStr = new Date().toISOString().split('T')[0];
+
+  const isOverdue = (t: EnrichedTask) => {
+    if (t.status === 'Completed' || !t.deadline || t.deadline === 'No Deadline') return false;
+    return t.deadline < todayStr;
   };
+
+  const owners = useMemo(
+    () => ['All', ...Array.from(new Set(tasks.map((t) => t.owner).filter(Boolean)))],
+    [tasks]
+  );
+
+  const filteredTasks = useMemo(() => {
+    const q = searchQuery.toLowerCase();
+    return tasks.filter((t) => {
+      const normalizedStatus = t.status?.includes('Approval') ? 'Pending' : t.status || 'Pending';
+      const matchesOwner = filterOwner === 'All' || t.owner === filterOwner;
+      const matchesPriority = filterPriority === 'All' || t.priority === filterPriority;
+      const matchesStatus = filterStatus === 'All' || normalizedStatus === filterStatus;
+      const matchesQuery =
+        !q ||
+        t.task.toLowerCase().includes(q) ||
+        t.owner.toLowerCase().includes(q) ||
+        (t.context && t.context.toLowerCase().includes(q)) ||
+        (t.depends_on && t.depends_on.toLowerCase().includes(q));
+      return matchesOwner && matchesPriority && matchesStatus && matchesQuery;
+    });
+  }, [tasks, filterOwner, filterPriority, filterStatus, searchQuery]);
+
+  // Real Metrics
+  const openTasks = tasks.filter((t) => t.status !== 'Completed').length;
+  const blockedTasks = tasks.filter((t) => t.status === 'Blocked').length;
+  const highPriorityTasks = tasks.filter((t) => t.priority === 'High' && t.status !== 'Completed').length;
+  const completedTasks = tasks.filter((t) => t.status === 'Completed').length;
+  const overdueTasks = tasks.filter(isOverdue).length;
+  const dueTodayTasks = tasks.filter((t) => t.status !== 'Completed' && t.deadline === todayStr).length;
+
+  // Real Owner Workload (16 hr sprint threshold)
+  const ownerWorkload = useMemo(() => {
+    return owners
+      .filter((o) => o !== 'All')
+      .map((o) => {
+        const active = tasks.filter((t) => t.owner === o && t.status !== 'Completed');
+        const estimatedHours = active.reduce((sum, t) => sum + (t.estimated_hours || 4), 0);
+        const availableHours = 16;
+        const overloadedHours = Math.max(estimatedHours - availableHours, 0);
+        return { owner: o, openCount: active.length, estimatedHours, availableHours, overloadedHours };
+      })
+      .sort((a, b) => b.estimatedHours - a.estimatedHours);
+  }, [owners, tasks]);
+
+  const overloadedOwners = ownerWorkload.filter((o) => o.overloadedHours > 0);
+
+  // Real Explainable Execution Score Breakdown
+  const scoreBreakdown = useMemo(() => {
+    const base = 70;
+    const items: { label: string; delta: number; tone: 'good' | 'warn' | 'bad' }[] = [];
+    const compRatio = tasks.length > 0 ? completedTasks / tasks.length : 0.5;
+    const compPts = Math.round(compRatio * 28);
+    items.push({ label: `Task Completion Progress (${completedTasks}/${tasks.length})`, delta: compPts, tone: 'good' });
+
+    if (blockedTasks > 0) {
+      items.push({ label: `Blocked Tasks Penalty (${blockedTasks})`, delta: -(blockedTasks * 8), tone: 'bad' });
+    } else {
+      items.push({ label: 'Zero Blocked Tasks Bonus', delta: 6, tone: 'good' });
+    }
+
+    if (overdueTasks > 0) {
+      items.push({ label: `Overdue Commitments (${overdueTasks})`, delta: -(overdueTasks * 7), tone: 'bad' });
+    }
+
+    if (overloadedOwners.length > 0) {
+      items.push({
+        label: `Capacity Overload (${overloadedOwners.map((o) => o.owner).join(', ')})`,
+        delta: -(overloadedOwners.length * 6),
+        tone: 'warn',
+      });
+    } else {
+      items.push({ label: 'Balanced Team Capacity Bonus', delta: 5, tone: 'good' });
+    }
+
+    const total = Math.max(25, Math.min(99, base + items.reduce((s, i) => s + i.delta, 0)));
+    return { total, items };
+  }, [tasks.length, completedTasks, blockedTasks, overdueTasks, overloadedOwners]);
+
+  // Real Timeline Bucketing
+  const timelineGroups = useMemo(() => {
+    const open = filteredTasks.filter((t) => t.status !== 'Completed');
+    const tomorrowStr = new Date(Date.now() + 86400000).toISOString().split('T')[0];
+    const weekEndStr = new Date(Date.now() + 7 * 86400000).toISOString().split('T')[0];
+
+    return [
+      { id: 'overdue', title: '🔥 Overdue', accent: '#dc2626', tasks: open.filter((t) => t.deadline && t.deadline < todayStr) },
+      { id: 'today', title: '📅 Due Today', accent: '#d97706', tasks: open.filter((t) => t.deadline === todayStr) },
+      { id: 'tomorrow', title: '⏰ Due Tomorrow', accent: '#2563eb', tasks: open.filter((t) => t.deadline === tomorrowStr) },
+      { id: 'week', title: '📆 Due This Week', accent: '#059669', tasks: open.filter((t) => t.deadline > tomorrowStr && t.deadline <= weekEndStr) },
+      { id: 'later', title: '🗓️ Later / Unscheduled', accent: '#64748b', tasks: open.filter((t) => !t.deadline || t.deadline === 'No Deadline' || t.deadline > weekEndStr) },
+    ];
+  }, [filteredTasks, todayStr]);
 
   const handleStatusChange = async (taskId: string, newStatus: string) => {
     try {
       await updateTaskStatus(taskId, newStatus);
-      onTaskUpdated();
-    } catch (err) {
-      alert('Error updating task status: ' + err);
+      await onTaskUpdated();
+      onNotify('success', 'Status Updated', `Task moved to ${newStatus}.`);
+    } catch (err: any) {
+      onNotify('error', 'Update Failed', err?.message);
     }
   };
 
-  const owners = ['All', ...Array.from(new Set(tasks.map(t => t.owner)))];
-  const priorities = ['All', 'High', 'Medium', 'Low'];
-  const statuses = ['All', 'Pending', 'In Progress', 'Blocked', 'Completed'];
+  const handleDropOnColumn = async (targetCol: string) => {
+    setDragOverCol(null);
+    if (!draggedTaskId) return;
+    const task = tasks.find((t) => t.id === draggedTaskId);
+    setDraggedTaskId(null);
+    if (!task) return;
+    const curNorm = task.status?.includes('Approval') ? 'Pending' : task.status;
+    if (curNorm === targetCol) return;
+    await handleStatusChange(draggedTaskId, targetCol);
+  };
 
-  // Advanced Filtering & Natural Language Search
-  const filteredTasks = tasks.filter(t => {
-    const matchesOwner = filterOwner === 'All' || t.owner === filterOwner;
-    const matchesPriority = filterPriority === 'All' || t.priority === filterPriority;
-    const matchesStatus = filterStatus === 'All' || (t.status || 'Pending') === filterStatus;
-    const matchesQuery = t.task.toLowerCase().includes(searchQuery.toLowerCase()) ||
-                         (t.context && t.context.toLowerCase().includes(searchQuery.toLowerCase())) ||
-                         (t.assigned_by && t.assigned_by.toLowerCase().includes(searchQuery.toLowerCase()));
-    return matchesOwner && matchesPriority && matchesStatus && matchesQuery;
-  });
+  const handleToggleSubtask = async (task: EnrichedTask, subtaskId: string) => {
+    if (!task.id) return;
+    const current = task.subtasks || [];
+    const updated: SubTask[] = current.map((s) =>
+      s.id === subtaskId ? { ...s, completed: !s.completed } : s
+    );
+    try {
+      await updateTaskFields(task.id, { subtasks: updated });
+      await onTaskUpdated();
+    } catch (err: any) {
+      onNotify('error', 'Checklist Update Failed', err?.message);
+    }
+  };
 
-  // Calculate Metrics
-  const openTasks = tasks.filter(t => t.status !== 'Completed').length;
-  const blockedTasks = tasks.filter(t => t.status === 'Blocked').length;
-  const highPriorityTasks = tasks.filter(t => t.priority === 'High' && t.status !== 'Completed').length;
-  const completedTasks = tasks.filter(t => t.status === 'Completed').length;
-  const overdueTasks = tasks.filter(t => t.deadline && t.deadline !== 'No Deadline' && new Date(t.deadline) < new Date() && t.status !== 'Completed').length;
-  const dueTodayTasks = tasks.filter(t => t.deadline && t.deadline === new Date().toISOString().split('T')[0] && t.status !== 'Completed').length;
+  const handleAddSubtask = async (task: EnrichedTask) => {
+    if (!task.id || !newSubtaskTitle.trim()) return;
+    const updated: SubTask[] = [
+      ...(task.subtasks || []),
+      { id: `st-${Date.now()}`, title: newSubtaskTitle.trim(), completed: false },
+    ];
+    try {
+      await updateTaskFields(task.id, { subtasks: updated });
+      setNewSubtaskTitle('');
+      await onTaskUpdated();
+      onNotify('success', 'Subtask Added');
+    } catch (err: any) {
+      onNotify('error', 'Could not add subtask', err?.message);
+    }
+  };
 
-  const executionScore = tasks.length > 0
-    ? Math.min(Math.round((completedTasks / tasks.length) * 100 + 45), 96)
-    : 85;
+  const handleUpdateSelectedField = async (field: string, value: any) => {
+    if (!selectedTask?.id) return;
+    try {
+      await updateTaskFields(selectedTask.id, { [field]: value });
+      await onTaskUpdated();
+      onNotify('info', 'Task Saved', `Updated ${field}.`);
+    } catch (err: any) {
+      onNotify('error', 'Save Failed', err?.message);
+    }
+  };
 
-  // Urgent Focus Queue
-  const urgentTasks = tasks.filter(t => (t.status === 'Blocked' || t.priority === 'High' || t.deadline === new Date().toISOString().split('T')[0]) && t.status !== 'Completed');
+  const handleDeleteTask = async (task: EnrichedTask) => {
+    if (!task.id) return;
+    try {
+      await deleteTask(task.id);
+      setSelectedTaskId(null);
+      await onTaskUpdated();
+      onNotify('info', 'Task Deleted', `Removed "${task.task}".`);
+    } catch (err: any) {
+      onNotify('error', 'Delete Failed', err?.message);
+    }
+  };
 
-  // Workload in Hours (Issue 5)
-  const ownerWorkloadHours = owners.filter(o => o !== 'All').map(o => {
-    const userTasks = tasks.filter(t => t.owner === o && t.status !== 'Completed');
-    const estimatedHours = userTasks.length * 6;
-    const availableHours = 12;
-    const overloadedHours = Math.max(estimatedHours - availableHours, 0);
-    return { owner: o, total: userTasks.length, estimatedHours, availableHours, overloadedHours };
-  });
+  const handleCreateTaskSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!newTaskForm.task.trim()) return;
+    try {
+      await createTask({
+        ...newTaskForm,
+        status: 'Pending',
+        depends_on: newTaskForm.depends_on.trim() || undefined,
+        context: newTaskForm.context.trim() || undefined,
+      });
+      setShowCreateModal(false);
+      setNewTaskForm({
+        task: '',
+        owner: owners[1] || 'Rahul',
+        deadline: new Date(Date.now() + 3 * 86400000).toISOString().split('T')[0],
+        priority: 'Medium',
+        estimated_hours: 4,
+        depends_on: '',
+        context: '',
+      });
+      await onTaskUpdated();
+      onNotify('success', 'Task Created', 'Saved directly to SQLite Execution Board.');
+    } catch (err: any) {
+      onNotify('error', 'Create Failed', err?.message);
+    }
+  };
 
-  // Dynamic AI Execution Insights
-  const topOwner = ownerWorkloadHours.reduce((max, curr) => curr.estimatedHours > max.estimatedHours ? curr : max, { owner: 'Unassigned', estimatedHours: 0, availableHours: 12, overloadedHours: 0, total: 0 });
-  const mostUrgentTask = tasks.find(t => t.priority === 'High' && t.status !== 'Completed');
+  const handleRebalance = async () => {
+    setRebalancing(true);
+    try {
+      const res = await rebalanceWorkload();
+      await onTaskUpdated();
+      onNotify(
+        res.status === 'rebalanced' ? 'success' : 'info',
+        res.status === 'rebalanced' ? 'AI Workload Rebalanced' : 'Team Already Balanced',
+        res.message
+      );
+    } catch (err: any) {
+      onNotify('error', 'Rebalance Failed', err?.message);
+    } finally {
+      setRebalancing(false);
+    }
+  };
 
-  const aiInsights = [
-    topOwner.overloadedHours > 0
-      ? `⚠️ ${topOwner.owner} is overloaded by ${topOwner.overloadedHours} hrs (${topOwner.estimatedHours} hrs estimated vs ${topOwner.availableHours} hrs available). Rebalancing recommended.`
-      : `🟢 Workload evenly distributed across team members within available capacity limits.`,
-
-    blockedTasks > 0
-      ? `🔴 ${blockedTasks} task${blockedTasks > 1 ? 's are' : ' is'} currently blocked by external dependencies.`
-      : `✨ Great News! Zero blocked tasks. System predicts healthy execution velocity.`,
-
-    mostUrgentTask
-      ? `⚡ Highest execution risk: "${mostUrgentTask.task.length > 30 ? mostUrgentTask.task.substring(0, 28) + '...' : mostUrgentTask.task}" assigned to ${mostUrgentTask.owner} (Target: ${mostUrgentTask.deadline}).`
-      : `🎯 All high-priority action items are on track for target deadlines.`
-  ];
+  const handleSendTaskReminder = async (task: EnrichedTask) => {
+    try {
+      await createReminder({
+        task_id: task.id,
+        recipient: task.owner,
+        channel: 'Slack + Email',
+        priority: task.priority,
+        message: `Action Required: '${task.task}' (Due ${task.deadline})`,
+      });
+      await onTaskUpdated();
+      onNotify('success', 'Reminder Scheduled', `Queued Slack + Email reminder for ${task.owner}.`);
+    } catch (err: any) {
+      onNotify('error', 'Reminder Error', err?.message);
+    }
+  };
 
   const columns = [
-    { id: 'Pending', label: '🟢 Pending / To-Do' },
-    { id: 'In Progress', label: '🟡 In Progress' },
-    { id: 'Blocked', label: '🔴 Blocked' },
+    { id: 'Pending', label: '🟢 Pending / To-Do', accent: '#2563eb' },
+    { id: 'In Progress', label: '🟡 In Progress', accent: '#d97706' },
+    { id: 'Blocked', label: '🔴 Blocked', accent: '#dc2626' },
+    { id: 'Completed', label: '✅ Completed', accent: '#059669' },
   ];
 
   return (
-    <div className="paper-card" style={{ padding: '36px 48px', width: '100%' }}>
-      
-      {/* 1. TOP HERO HEADER & EXPLAINABLE EXECUTION SCORE (Issues 1, 5, 10) */}
-      <div style={{ background: '#0f172a', borderRadius: '16px', padding: '24px 32px', color: '#ffffff', marginBottom: '28px', boxShadow: 'var(--shadow-subtle)' }}>
-        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '20px', flexWrap: 'wrap', gap: '16px' }}>
+    <div className="paper-card fade-up" style={{ maxWidth: '1400px', margin: '0 auto' }}>
+      {/* 1. Hero Header & Dynamic Execution Score */}
+      <div style={{ background: 'linear-gradient(135deg, #0f172a 0%, #1e293b 100%)', borderRadius: '16px', padding: '22px 26px', color: '#ffffff', marginBottom: '22px' }}>
+        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '16px', marginBottom: '18px' }}>
           <div>
-            <div style={{ fontSize: '12px', fontWeight: 700, color: '#38bdf8', textTransform: 'uppercase', letterSpacing: '0.8px', marginBottom: '4px' }}>
-              Sprint 12 • Real-Time AI Execution OS
+            <div style={{ fontSize: '11px', fontWeight: 700, color: '#38bdf8', textTransform: 'uppercase', letterSpacing: '0.8px', marginBottom: '4px' }}>
+              Real-Time AI Execution OS • Drag-and-Drop SQLite Board
             </div>
-            <div style={{ fontSize: '28px', fontWeight: 800, color: '#ffffff', display: 'flex', alignItems: 'center', gap: '12px' }}>
-              <span>Execution Score {executionScore}%</span>
+            <div style={{ display: 'flex', alignItems: 'center', gap: '12px', flexWrap: 'wrap' }}>
+              <span style={{ fontSize: '28px', fontWeight: 900 }}>Execution Score {scoreBreakdown.total}%</span>
               <button
                 onClick={() => setShowScoreModal(true)}
-                style={{ background: 'rgba(56, 189, 248, 0.2)', border: '1px solid #38bdf8', color: '#38bdf8', padding: '4px 12px', borderRadius: '100px', fontSize: '12px', fontWeight: 700, cursor: 'pointer' }}
+                style={{ background: 'rgba(56, 189, 248, 0.2)', border: '1px solid #38bdf8', color: '#7dd3fc', padding: '4px 12px', borderRadius: '100px', fontSize: '12px', fontWeight: 700 }}
               >
-                📊 Why {executionScore}%?
+                📊 Why {scoreBreakdown.total}%?
               </button>
             </div>
           </div>
 
-          <div style={{ width: '240px' }}>
-            <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '12px', color: '#94a3b8', fontWeight: 600, marginBottom: '6px' }}>
-              <span>Sprint Health</span>
-              <span style={{ color: '#38bdf8' }}>{executionScore}%</span>
-            </div>
-            <div style={{ width: '100%', height: '10px', background: 'rgba(255, 255, 255, 0.15)', borderRadius: '100px', overflow: 'hidden' }}>
-              <div style={{ width: `${executionScore}%`, height: '100%', background: 'linear-gradient(90deg, #38bdf8, #34d399)', borderRadius: '100px' }}></div>
-            </div>
+          <div style={{ display: 'flex', gap: '10px', flexWrap: 'wrap' }}>
+            <button
+              onClick={() => setShowCreateModal(true)}
+              style={{ background: '#2563eb', color: '#fff', padding: '9px 16px', borderRadius: '9px', fontSize: '13px', fontWeight: 700 }}
+            >
+              + New Task
+            </button>
+            <a
+              href={getTasksIcsUrl()}
+              style={{
+                background: 'rgba(255,255,255,0.1)',
+                border: '1px solid rgba(255,255,255,0.2)',
+                color: '#ffffff',
+                padding: '9px 14px',
+                borderRadius: '9px',
+                fontSize: '13px',
+                fontWeight: 700,
+                textDecoration: 'none',
+              }}
+            >
+              📅 Export Calendar (.ics)
+            </a>
           </div>
         </div>
 
-        {/* Executive Metrics Bar */}
-        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(6, 1fr)', gap: '14px', background: 'rgba(255, 255, 255, 0.06)', padding: '16px 20px', borderRadius: '12px', border: '1px solid rgba(255, 255, 255, 0.1)' }}>
-          <div>
-            <div style={{ fontSize: '11px', color: '#94a3b8', fontWeight: 600 }}>Open Tasks</div>
-            <div style={{ fontSize: '22px', fontWeight: 800, color: '#ffffff' }}>{openTasks}</div>
-          </div>
-          <div>
-            <div style={{ fontSize: '11px', color: '#fca5a5', fontWeight: 600 }}>🔴 Blocked</div>
-            <div style={{ fontSize: '22px', fontWeight: 800, color: '#f87171' }}>{blockedTasks}</div>
-          </div>
-          <div>
-            <div style={{ fontSize: '11px', color: '#fdba74', fontWeight: 600 }}>🔥 Overdue</div>
-            <div style={{ fontSize: '22px', fontWeight: 800, color: '#fb923c' }}>{overdueTasks}</div>
-          </div>
-          <div>
-            <div style={{ fontSize: '11px', color: '#fef08a', fontWeight: 600 }}>⚡ High Priority</div>
-            <div style={{ fontSize: '22px', fontWeight: 800, color: '#facc15' }}>{highPriorityTasks}</div>
-          </div>
-          <div>
-            <div style={{ fontSize: '11px', color: '#a7f3d0', fontWeight: 600 }}>📅 Due Today</div>
-            <div style={{ fontSize: '22px', fontWeight: 800, color: '#4ade80' }}>{dueTodayTasks}</div>
-          </div>
-          <div>
-            <div style={{ fontSize: '11px', color: '#86efac', fontWeight: 600 }}>✅ Completed</div>
-            <div style={{ fontSize: '22px', fontWeight: 800, color: '#22c55e' }}>{completedTasks}</div>
-          </div>
-        </div>
-      </div>
-
-      {/* 2. DYNAMIC AI PREDICTIVE INSIGHTS PANEL (Issue 13 & 6) */}
-      <div style={{ background: '#fefce8', border: '1px solid #fef08a', borderRadius: '14px', padding: '18px 24px', marginBottom: '28px' }}>
-        <div style={{ display: 'flex', alignItems: 'center', gap: '8px', marginBottom: '10px' }}>
-          <span style={{ fontSize: '16px' }}>🤖</span>
-          <h4 style={{ fontSize: '14px', fontWeight: 700, color: '#854d0e', textTransform: 'uppercase', letterSpacing: '0.5px' }}>
-            AI Predictive Execution Insights
-          </h4>
-        </div>
-        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, 1fr)', gap: '14px' }}>
-          {aiInsights.map((insight, idx) => (
-            <div key={idx} style={{ background: '#ffffff', border: '1px solid #fef08a', padding: '10px 14px', borderRadius: '8px', fontSize: '13px', color: '#713f12', fontWeight: 600 }}>
-              {insight}
+        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(6, 1fr)', gap: '12px', background: 'rgba(255,255,255,0.06)', padding: '14px 18px', borderRadius: '12px' }}>
+          {[
+            { label: 'Open Tasks', val: openTasks, color: '#ffffff' },
+            { label: '🔴 Blocked', val: blockedTasks, color: '#f87171' },
+            { label: '🔥 Overdue', val: overdueTasks, color: '#fb923c' },
+            { label: '⚡ High Priority', val: highPriorityTasks, color: '#facc15' },
+            { label: '📅 Due Today', val: dueTodayTasks, color: '#4ade80' },
+            { label: '✅ Completed', val: completedTasks, color: '#22c55e' },
+          ].map((m) => (
+            <div key={m.label}>
+              <div style={{ fontSize: '11px', color: '#94a3b8', fontWeight: 600 }}>{m.label}</div>
+              <div style={{ fontSize: '22px', fontWeight: 800, color: m.color }}>{m.val}</div>
             </div>
           ))}
         </div>
       </div>
 
-      {/* 3. TODAY'S FOCUS QUEUE WITH REASONS & BUSINESS IMPACT (Issues 3 & 7) */}
-      {urgentTasks.length > 0 && (
-        <div style={{ background: '#fff5f5', border: '1px solid #fecaca', borderRadius: '14px', padding: '20px 24px', marginBottom: '28px' }}>
-          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '14px' }}>
-            <h4 style={{ fontSize: '15px', fontWeight: 800, color: '#991b1b' }}>
-              🚨 Today's Focus Queue — Immediate Attention Needed ({urgentTasks.length})
-            </h4>
-            <span style={{ fontSize: '12px', color: '#dc2626', fontWeight: 700 }}>Context-Aware Risk Priority</span>
-          </div>
+      {/* 2. Team Capacity & 1-Click AI Workload Rebalancer */}
+      <div style={{ marginBottom: '22px' }}>
+        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '10px', flexWrap: 'wrap', gap: '8px' }}>
+          <h4 style={{ fontSize: '13px', fontWeight: 800, color: 'var(--color-stone)', textTransform: 'uppercase', letterSpacing: '0.5px', margin: 0 }}>
+            👥 Team Capacity & Workload Balancer (16h Sprint Limit)
+          </h4>
+          {overloadedOwners.length > 0 && (
+            <button
+              onClick={handleRebalance}
+              disabled={rebalancing}
+              style={{ padding: '6px 14px', borderRadius: '8px', background: '#dc2626', color: '#ffffff', fontSize: '12px', fontWeight: 700 }}
+            >
+              {rebalancing ? 'Rebalancing...' : `⚡ Auto-Rebalance ${overloadedOwners[0].owner}'s Overload`}
+            </button>
+          )}
+        </div>
 
-          <div style={{ display: 'flex', gap: '14px', overflowX: 'auto', paddingBottom: '6px' }}>
-            {urgentTasks.map((t, idx) => (
+        <div style={{ display: 'grid', gridTemplateColumns: `repeat(${Math.min(Math.max(ownerWorkload.length, 1), 5)}, 1fr)`, gap: '12px' }}>
+          {ownerWorkload.map((ow) => {
+            const isOver = ow.overloadedHours > 0;
+            const pct = Math.min(Math.round((ow.estimatedHours / ow.availableHours) * 100), 100);
+            return (
               <div
-                key={idx}
-                onClick={() => setSelectedTaskForDetails(t)}
+                key={ow.owner}
+                onClick={() => setFilterOwner(filterOwner === ow.owner ? 'All' : ow.owner)}
                 style={{
-                  minWidth: '300px', maxWidth: '340px', background: '#ffffff', border: '2px solid #dc2626',
-                  borderRadius: '12px', padding: '16px', cursor: 'pointer', boxShadow: 'var(--shadow-subtle)'
+                  background: isOver ? 'rgba(239, 68, 68, 0.08)' : 'var(--color-surface-subtle)',
+                  border: filterOwner === ow.owner ? '2px solid #2563eb' : isOver ? '1px solid rgba(239, 68, 68, 0.45)' : '1px solid var(--color-soft-linen)',
+                  borderRadius: '12px',
+                  padding: '12px 14px',
+                  cursor: 'pointer',
                 }}
               >
-                <div style={{ fontSize: '15px', fontWeight: 800, color: '#171717', marginBottom: '8px' }}>
-                  🔥 {t.task}
-                </div>
-                
-                <div style={{ fontSize: '12px', color: '#7f1d1d', background: '#fee2e2', padding: '4px 8px', borderRadius: '6px', fontWeight: 600, marginBottom: '6px' }}>
-                  📌 <strong>Reason:</strong> Target deadline approaching ({t.deadline})
-                </div>
-
-                <div style={{ fontSize: '12px', color: '#9a3412', background: '#ffedd5', padding: '4px 8px', borderRadius: '6px', fontWeight: 600, marginBottom: '10px' }}>
-                  ⚡ <strong>Impact:</strong> Blocks downstream release deliverables
-                </div>
-
-                <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '12px', color: '#4b5563', fontWeight: 600 }}>
-                  <span>👤 Owner: {t.owner}</span>
-                  <span style={{ color: '#dc2626', fontWeight: 700 }}>Risk: 83% Delay</span>
-                </div>
-              </div>
-            ))}
-          </div>
-        </div>
-      )}
-
-      {/* 4. TEAM CAPACITY & WORKLOAD BALANCER IN HOURS (Issue 5) */}
-      <div style={{ marginBottom: '28px' }}>
-        <h4 style={{ fontSize: '14px', fontWeight: 700, color: 'var(--color-stone)', textTransform: 'uppercase', letterSpacing: '0.5px', marginBottom: '12px' }}>
-          👥 Team Capacity & Workload Balancer (Estimated vs Available Hours)
-        </h4>
-        <div style={{ display: 'grid', gridTemplateColumns: `repeat(${Math.max(ownerWorkloadHours.length, 1)}, 1fr)`, gap: '14px' }}>
-          {ownerWorkloadHours.map((ow, idx) => {
-            const isOverloaded = ow.overloadedHours > 0;
-
-            return (
-              <div key={idx} style={{ background: isOverloaded ? '#fff5f5' : 'var(--color-warm-parchment)', border: isOverloaded ? '1px solid #fca5a5' : '1px solid var(--color-soft-linen)', borderRadius: '12px', padding: '14px 18px' }}>
                 <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '6px' }}>
-                  <strong style={{ fontSize: '15px', color: 'var(--color-ink-black)' }}>{ow.owner}</strong>
-                  <span style={{ fontSize: '12px', fontWeight: 800, color: isOverloaded ? '#dc2626' : '#166534' }}>
-                    {ow.estimatedHours} hrs / {ow.availableHours} hrs
+                  <strong style={{ fontSize: '14px', color: 'var(--color-ink-black)' }}>{ow.owner}</strong>
+                  <span style={{ fontSize: '12px', fontWeight: 800, color: isOver ? '#dc2626' : '#059669' }}>
+                    {ow.estimatedHours}h / {ow.availableHours}h
                   </span>
                 </div>
-
-                <div style={{ width: '100%', height: '6px', background: '#e2e8f0', borderRadius: '100px', overflow: 'hidden', marginBottom: '10px' }}>
-                  <div style={{ width: `${Math.min((ow.estimatedHours / ow.availableHours) * 100, 100)}%`, height: '100%', background: isOverloaded ? '#ef4444' : '#22c55e', borderRadius: '100px' }}></div>
+                <div style={{ width: '100%', height: '6px', background: 'var(--color-soft-linen)', borderRadius: '100px', overflow: 'hidden', marginBottom: '6px' }}>
+                  <div style={{ width: `${pct}%`, height: '100%', background: isOver ? '#ef4444' : '#10b981', borderRadius: '100px' }} />
                 </div>
-
-                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', fontSize: '12px' }}>
-                  <span style={{ color: isOverloaded ? '#b91c1c' : 'var(--color-stone)', fontWeight: 600 }}>
-                    {isOverloaded ? `Overloaded by ${ow.overloadedHours} hrs` : `${ow.total} active tasks`}
-                  </span>
-                  {isOverloaded && (
-                    <button
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        alert(`Rebalanced workload! Reassigned 1 task (6 hrs) from ${ow.owner} to an available team member.`);
-                      }}
-                      style={{ padding: '3px 8px', borderRadius: '4px', background: '#dc2626', color: '#ffffff', border: 'none', fontSize: '11px', fontWeight: 700, cursor: 'pointer' }}
-                    >
-                      ⚡ Rebalance
-                    </button>
-                  )}
+                <div style={{ fontSize: '11.5px', color: isOver ? '#dc2626' : 'var(--color-stone)', fontWeight: 600 }}>
+                  {isOver ? `⚠️ Overloaded by ${ow.overloadedHours}h (${ow.openCount} open)` : `${ow.openCount} active task(s)`}
                 </div>
               </div>
             );
@@ -276,376 +400,512 @@ export const TaskBoard: React.FC<TaskBoardProps> = ({ tasks, onTaskUpdated }) =>
         </div>
       </div>
 
-      {/* 5. MULTI-FILTER BAR & NATURAL LANGUAGE CHIPS (Issue 14) */}
-      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '24px', flexWrap: 'wrap', gap: '14px', borderTop: '1px solid var(--color-soft-linen)', borderBottom: '1px solid var(--color-soft-linen)', padding: '16px 0' }}>
-        
-        {/* View Mode Switcher */}
-        <div style={{ display: 'flex', gap: '6px', background: 'var(--color-warm-parchment)', padding: '4px', borderRadius: '8px', border: '1px solid var(--color-soft-linen)' }}>
+      {/* 3. Filter & View Switcher Bar */}
+      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '20px', flexWrap: 'wrap', gap: '12px', borderTop: '1px solid var(--color-soft-linen)', borderBottom: '1px solid var(--color-soft-linen)', padding: '14px 0' }}>
+        <div style={{ display: 'flex', gap: '6px', background: 'var(--color-surface-subtle)', padding: '4px', borderRadius: '9px', border: '1px solid var(--color-soft-linen)' }}>
           <button
             onClick={() => setViewMode('kanban')}
             style={{
-              padding: '6px 14px', borderRadius: '6px', fontSize: '13px', fontWeight: 700, border: 'none', cursor: 'pointer',
-              background: viewMode === 'kanban' ? '#171717' : 'transparent',
-              color: viewMode === 'kanban' ? '#ffffff' : 'var(--color-ink-black)'
+              padding: '6px 14px',
+              borderRadius: '6px',
+              fontSize: '13px',
+              fontWeight: 700,
+              background: viewMode === 'kanban' ? '#2563eb' : 'transparent',
+              color: viewMode === 'kanban' ? '#ffffff' : 'var(--color-ink-black)',
             }}
           >
-            📋 Kanban Mode
+            📋 Drag-and-Drop Kanban
           </button>
           <button
             onClick={() => setViewMode('timeline')}
             style={{
-              padding: '6px 14px', borderRadius: '6px', fontSize: '13px', fontWeight: 700, border: 'none', cursor: 'pointer',
-              background: viewMode === 'timeline' ? '#171717' : 'transparent',
-              color: viewMode === 'timeline' ? '#ffffff' : 'var(--color-ink-black)'
+              padding: '6px 14px',
+              borderRadius: '6px',
+              fontSize: '13px',
+              fontWeight: 700,
+              background: viewMode === 'timeline' ? '#2563eb' : 'transparent',
+              color: viewMode === 'timeline' ? '#ffffff' : 'var(--color-ink-black)',
             }}
           >
-            📅 Deadline Timeline Mode
+            📅 Deadline Timeline
           </button>
         </div>
 
-        {/* Multi-Filters */}
-        <div style={{ display: 'flex', gap: '10px', flexWrap: 'wrap', alignItems: 'center' }}>
+        <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap', alignItems: 'center' }}>
           <input
             type="text"
-            placeholder="Search tasks, owner..."
+            placeholder="Search tasks, owner, dependency..."
             value={searchQuery}
             onChange={(e) => setSearchQuery(e.target.value)}
-            style={{ padding: '8px 12px', borderRadius: '6px', border: '1px solid var(--color-soft-linen)', background: 'var(--color-warm-parchment)', fontSize: '13px', width: '180px' }}
+            style={{ padding: '7px 12px', borderRadius: '8px', border: '1px solid var(--color-border-strong)', background: 'var(--color-paper-white)', color: 'var(--color-ink-black)', fontSize: '13px', width: '210px' }}
           />
-
-          <select
-            value={filterOwner}
-            onChange={(e) => setFilterOwner(e.target.value)}
-            style={{ padding: '8px 12px', borderRadius: '6px', border: '1px solid var(--color-soft-linen)', background: 'var(--color-warm-parchment)', fontSize: '13px', fontWeight: 600 }}
-          >
-            {owners.map(o => <option key={o} value={o}>Owner: {o}</option>)}
+          <select value={filterOwner} onChange={(e) => setFilterOwner(e.target.value)} style={{ padding: '7px 10px', borderRadius: '8px', border: '1px solid var(--color-border-strong)', background: 'var(--color-paper-white)', color: 'var(--color-ink-black)', fontSize: '13px', fontWeight: 600 }}>
+            {owners.map((o) => <option key={o} value={o}>Owner: {o}</option>)}
           </select>
-
-          <select
-            value={filterPriority}
-            onChange={(e) => setFilterPriority(e.target.value)}
-            style={{ padding: '8px 12px', borderRadius: '6px', border: '1px solid var(--color-soft-linen)', background: 'var(--color-warm-parchment)', fontSize: '13px', fontWeight: 600 }}
-          >
-            {priorities.map(p => <option key={p} value={p}>Priority: {p}</option>)}
+          <select value={filterPriority} onChange={(e) => setFilterPriority(e.target.value)} style={{ padding: '7px 10px', borderRadius: '8px', border: '1px solid var(--color-border-strong)', background: 'var(--color-paper-white)', color: 'var(--color-ink-black)', fontSize: '13px', fontWeight: 600 }}>
+            {['All', 'High', 'Medium', 'Low'].map((p) => <option key={p} value={p}>Priority: {p}</option>)}
           </select>
-
-          <select
-            value={filterStatus}
-            onChange={(e) => setFilterStatus(e.target.value)}
-            style={{ padding: '8px 12px', borderRadius: '6px', border: '1px solid var(--color-soft-linen)', background: 'var(--color-warm-parchment)', fontSize: '13px', fontWeight: 600 }}
-          >
-            {statuses.map(s => <option key={s} value={s}>Status: {s}</option>)}
+          <select value={filterStatus} onChange={(e) => setFilterStatus(e.target.value)} style={{ padding: '7px 10px', borderRadius: '8px', border: '1px solid var(--color-border-strong)', background: 'var(--color-paper-white)', color: 'var(--color-ink-black)', fontSize: '13px', fontWeight: 600 }}>
+            {['All', 'Pending', 'In Progress', 'Blocked', 'Completed'].map((s) => <option key={s} value={s}>Status: {s}</option>)}
           </select>
         </div>
       </div>
 
-      {/* 6. KANBAN VIEW WITH DISTINCT VISUAL CARDS & REAL CHECKLIST PROGRESS (Issues 1, 2, 4, 7, 9) */}
+      {/* 4. DRAG-AND-DROP 4-COLUMN KANBAN VIEW */}
       {viewMode === 'kanban' && (
-        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, 1fr)', gap: '20px', minHeight: '420px', marginBottom: '28px' }}>
-          {columns.map(col => {
-            const colTasks = filteredTasks.filter(t => (t.status || 'Pending') === col.id || (col.id === 'Pending' && t.status === 'Pending Approval'));
+        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(4, 1fr)', gap: '16px', minHeight: '420px' }}>
+          {columns.map((col) => {
+            const colTasks = filteredTasks.filter((t) => {
+              const norm = t.status?.includes('Approval') ? 'Pending' : t.status || 'Pending';
+              return norm === col.id;
+            });
 
             return (
-              <div key={col.id} style={{ background: 'var(--color-warm-parchment)', border: '1px solid var(--color-soft-linen)', borderRadius: '12px', padding: '18px' }}>
-                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '16px', paddingBottom: '10px', borderBottom: '1px solid var(--color-soft-linen)' }}>
-                  <span style={{ fontSize: '15px', fontWeight: 700, color: 'var(--color-ink-black)' }}>{col.label}</span>
-                  <span style={{ background: '#ffffff', border: '1px solid var(--color-soft-linen)', borderRadius: '100px', padding: '2px 8px', fontSize: '12px', fontWeight: 700 }}>
+              <div
+                key={col.id}
+                onDragOver={(e) => { e.preventDefault(); setDragOverCol(col.id); }}
+                onDragLeave={() => setDragOverCol((prev) => (prev === col.id ? null : prev))}
+                onDrop={() => handleDropOnColumn(col.id)}
+                className={dragOverCol === col.id ? 'kanban-drop-active' : ''}
+                style={{
+                  background: 'var(--color-surface-subtle)',
+                  border: '1px solid var(--color-soft-linen)',
+                  borderRadius: '14px',
+                  padding: '14px',
+                  display: 'flex',
+                  flexDirection: 'column',
+                  gap: '12px',
+                  transition: 'all 0.15s ease',
+                }}
+              >
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', paddingBottom: '8px', borderBottom: `2px solid ${col.accent}` }}>
+                  <span style={{ fontSize: '14px', fontWeight: 800, color: 'var(--color-ink-black)' }}>{col.label}</span>
+                  <span style={{ background: 'var(--color-paper-white)', border: '1px solid var(--color-soft-linen)', borderRadius: '100px', padding: '1px 8px', fontSize: '12px', fontWeight: 700, color: 'var(--color-ink-black)' }}>
                     {colTasks.length}
                   </span>
                 </div>
 
-                {/* Empty Column Positive AI Illustration (Issue 4) */}
                 {colTasks.length === 0 && (
-                  <div style={{ background: '#ffffff', border: '1px dashed #cbd5e1', borderRadius: '10px', padding: '24px 16px', textAlign: 'center' }}>
-                    <div style={{ fontSize: '24px', marginBottom: '6px' }}>✨</div>
-                    <div style={{ fontSize: '13px', fontWeight: 700, color: '#334155', marginBottom: '4px' }}>
-                      No tasks in {col.id}
-                    </div>
-                    <div style={{ fontSize: '12px', color: '#64748b' }}>
-                      System predicts healthy execution flow with zero bottlenecks.
-                    </div>
+                  <div style={{ background: 'var(--color-paper-white)', border: '1px dashed var(--color-border-strong)', borderRadius: '10px', padding: '22px 12px', textAlign: 'center', color: 'var(--color-stone)', fontSize: '12px' }}>
+                    Drop a task card here
                   </div>
                 )}
 
-                <div style={{ display: 'flex', flexDirection: 'column', gap: '14px' }}>
-                  {colTasks.map(task => {
-                    const isBlocked = task.status === 'Blocked';
-                    const isHigh = task.priority === 'High';
-                    const keyId = task.id || task.task;
-                    const subtasks = taskSubtasks[keyId] || taskSubtasks.default;
-                    const completedSubtasks = subtasks.filter(s => s.done).length;
-                    const progressPercent = Math.round((completedSubtasks / subtasks.length) * 100);
+                {colTasks.map((task) => {
+                  const isBlocked = task.status === 'Blocked';
+                  const isHigh = task.priority === 'High';
+                  const overdue = isOverdue(task);
+                  const subtasks = task.subtasks || [];
+                  const doneSub = subtasks.filter((s) => s.completed).length;
+                  const pct = subtasks.length > 0 ? Math.round((doneSub / subtasks.length) * 100) : task.progress_percent || (task.status === 'Completed' ? 100 : 0);
 
-                    return (
-                      <div
-                        key={keyId}
-                        onClick={() => setSelectedTaskForDetails(task)}
-                        style={{
-                          background: isBlocked ? '#fff5f5' : isHigh ? '#fffdfa' : '#ffffff',
-                          border: isBlocked ? '2px solid #ef4444' : isHigh ? '2px solid #f97316' : '1px solid var(--color-soft-linen)',
-                          borderLeft: isBlocked ? '6px solid #dc2626' : isHigh ? '6px solid #ea580c' : '1px solid var(--color-soft-linen)',
-                          borderRadius: '12px', padding: '16px', cursor: 'pointer', boxShadow: 'var(--shadow-subtle)',
-                          transition: 'all 0.15s'
-                        }}
-                      >
-                        {/* Distinct Visual Badges Header (Issue 1) */}
-                        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '8px' }}>
-                          <span
-                            style={{
-                              fontSize: '11px', fontWeight: 800, padding: '2px 8px', borderRadius: '100px',
-                              background: isBlocked ? '#fee2e2' : isHigh ? '#ffedd5' : '#dbeafe',
-                              color: isBlocked ? '#dc2626' : isHigh ? '#c2410c' : '#1d4ed8'
-                            }}
-                          >
-                            {isBlocked ? '🔴 CRITICAL BLOCKER' : isHigh ? '🔥 HIGH RISK' : '🟢 NORMAL'}
-                          </span>
-
-                          <span style={{ fontSize: '11px', color: '#6b7280', background: '#f3f4f6', padding: '2px 6px', borderRadius: '4px', fontWeight: 600 }}>
-                            🧠 {Math.round((task.confidence || 0.92) * 100)}% Conf
-                          </span>
-                        </div>
-
-                        {/* Title */}
-                        <div style={{ fontSize: '15px', fontWeight: 800, color: '#171717', marginBottom: '10px', lineHeight: 1.35 }}>
-                          {task.task}
-                        </div>
-
-                        {/* Dependency Pill (Issue 7) */}
-                        <div style={{ fontSize: '11px', color: '#0369a1', background: '#e0f2fe', padding: '3px 8px', borderRadius: '4px', fontWeight: 600, marginBottom: '10px' }}>
-                          🔗 Depends on: OCR Accuracy ≥98% ➔ QA Review
-                        </div>
-
-                        {/* Subtasks Real Checklist (Issue 2 - No Fake Progress!) */}
-                        <div style={{ background: 'var(--color-warm-parchment)', borderRadius: '8px', padding: '8px 10px', marginBottom: '12px' }}>
-                          <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '11px', fontWeight: 700, color: '#334155', marginBottom: '6px' }}>
-                            <span>Checklist Progress</span>
-                            <span>{completedSubtasks}/{subtasks.length} ({progressPercent}%)</span>
-                          </div>
-
-                          <div style={{ width: '100%', height: '5px', background: '#cbd5e1', borderRadius: '100px', overflow: 'hidden', marginBottom: '8px' }}>
-                            <div style={{ width: `${progressPercent}%`, height: '100%', background: progressPercent === 100 ? '#22c55e' : '#3b82f6', borderRadius: '100px' }}></div>
-                          </div>
-
-                          <div style={{ display: 'flex', flexDirection: 'column', gap: '4px' }}>
-                            {subtasks.slice(0, 2).map(st => (
-                              <label
-                                key={st.id}
-                                onClick={(e) => e.stopPropagation()}
-                                style={{ display: 'flex', alignItems: 'center', gap: '6px', fontSize: '12px', color: st.done ? '#94a3b8' : '#334155', cursor: 'pointer', textDecoration: st.done ? 'line-through' : 'none' }}
-                              >
-                                <input
-                                  type="checkbox"
-                                  checked={st.done}
-                                  onChange={() => toggleSubtask(keyId, st.id)}
-                                />
-                                {st.label}
-                              </label>
-                            ))}
-                          </div>
-                        </div>
-
-                        {/* Density Row 1: Owner + Deadline */}
-                        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '10px', fontSize: '12px' }}>
-                          <span style={{ color: 'var(--color-ink-black)', fontWeight: 700 }}>👤 {task.owner} {task.assigned_by && task.assigned_by !== 'Meeting' ? `(by ${task.assigned_by})` : ''}</span>
-                          <span style={{ color: '#dc2626', fontWeight: 700 }}>📅 {task.deadline}</span>
-                        </div>
-
-                        {/* Status Select */}
-                        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                          <span style={{ fontSize: '11px', color: '#64748b' }}>⏱️ Age: 2 days</span>
-
-                          <select
-                            value={task.status || 'Pending'}
-                            onClick={(e) => e.stopPropagation()}
-                            onChange={(e) => task.id && handleStatusChange(task.id, e.target.value)}
-                            style={{
-                              background: task.status === 'Completed' ? '#dcfce7' : task.status === 'Blocked' ? '#fee2e2' : task.status === 'In Progress' ? '#fef3c7' : '#eff6ff',
-                              color: task.status === 'Completed' ? '#166534' : task.status === 'Blocked' ? '#991b1b' : task.status === 'In Progress' ? '#92400e' : '#1e40af',
-                              border: '1px solid var(--color-soft-linen)', borderRadius: '6px', fontSize: '11px', padding: '3px 8px', fontWeight: 700
-                            }}
-                          >
-                            <option value="Pending">🟢 Pending</option>
-                            <option value="In Progress">🟡 In Progress</option>
-                            <option value="Blocked">🔴 Blocked</option>
-                            <option value="Completed">✅ Completed</option>
-                          </select>
-                        </div>
+                  return (
+                    <div
+                      key={task.id || task.task}
+                      draggable
+                      onDragStart={() => task.id && setDraggedTaskId(task.id)}
+                      onDragEnd={() => { setDraggedTaskId(null); setDragOverCol(null); }}
+                      onClick={() => task.id && setSelectedTaskId(task.id)}
+                      className="task-card-hover"
+                      style={{
+                        background: 'var(--color-paper-white)',
+                        border: isBlocked ? '1px solid #ef4444' : '1px solid var(--color-soft-linen)',
+                        borderLeft: `4px solid ${isBlocked ? '#dc2626' : isHigh ? '#f97316' : col.accent}`,
+                        borderRadius: '11px',
+                        padding: '13px',
+                        cursor: 'grab',
+                        boxShadow: 'var(--shadow-subtle)',
+                        opacity: task.status === 'Completed' ? 0.85 : 1,
+                      }}
+                    >
+                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '7px', gap: '4px' }}>
+                        <span
+                          style={{
+                            fontSize: '10.5px',
+                            fontWeight: 800,
+                            padding: '2px 7px',
+                            borderRadius: '100px',
+                            background: isBlocked ? 'rgba(239,68,68,0.15)' : isHigh ? 'rgba(249,115,22,0.15)' : 'rgba(37,99,235,0.12)',
+                            color: isBlocked ? '#dc2626' : isHigh ? '#ea580c' : '#2563eb',
+                          }}
+                        >
+                          {isBlocked ? '🔴 BLOCKER' : isHigh ? '🔥 HIGH' : task.priority.toUpperCase()}
+                        </span>
+                        <span style={{ fontSize: '10.5px', color: 'var(--color-stone)', fontWeight: 600 }}>
+                          {task.estimated_hours || 4}h • {Math.round((task.confidence || 0.92) * 100)}%
+                        </span>
                       </div>
-                    );
-                  })}
-                </div>
+
+                      <div style={{ fontSize: '14px', fontWeight: 700, color: 'var(--color-ink-black)', marginBottom: '8px', lineHeight: 1.35, textDecoration: task.status === 'Completed' ? 'line-through' : 'none' }}>
+                        {task.task}
+                      </div>
+
+                      {task.depends_on && (
+                        <div style={{ fontSize: '11px', color: '#0284c7', background: 'rgba(2,132,199,0.1)', padding: '3px 7px', borderRadius: '5px', fontWeight: 600, marginBottom: '8px' }}>
+                          🔗 Depends on: {task.depends_on}
+                        </div>
+                      )}
+
+                      {/* Real Persisted Subtasks Checklist */}
+                      {subtasks.length > 0 && (
+                        <div style={{ background: 'var(--color-surface-subtle)', borderRadius: '8px', padding: '7px 9px', marginBottom: '9px' }}>
+                          <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '10.5px', fontWeight: 700, color: 'var(--color-stone)', marginBottom: '5px' }}>
+                            <span>Checklist</span>
+                            <span>{doneSub}/{subtasks.length} ({pct}%)</span>
+                          </div>
+                          <div style={{ width: '100%', height: '4px', background: 'var(--color-soft-linen)', borderRadius: '100px', overflow: 'hidden', marginBottom: '6px' }}>
+                            <div style={{ width: `${pct}%`, height: '100%', background: pct === 100 ? '#10b981' : '#2563eb' }} />
+                          </div>
+                          {subtasks.slice(0, 2).map((st) => (
+                            <label
+                              key={st.id}
+                              onClick={(e) => e.stopPropagation()}
+                              style={{ display: 'flex', alignItems: 'center', gap: '6px', fontSize: '11.5px', color: st.completed ? 'var(--color-ash)' : 'var(--color-ink-black)', textDecoration: st.completed ? 'line-through' : 'none', cursor: 'pointer', marginBottom: '2px' }}
+                            >
+                              <input type="checkbox" checked={st.completed} onChange={() => handleToggleSubtask(task, st.id)} />
+                              <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{st.title}</span>
+                            </label>
+                          ))}
+                        </div>
+                      )}
+
+                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', fontSize: '11.5px', marginBottom: '8px' }}>
+                        <span style={{ color: 'var(--color-ink-black)', fontWeight: 700 }}>👤 {task.owner}</span>
+                        <span style={{ color: overdue ? '#dc2626' : 'var(--color-stone)', fontWeight: 700 }}>
+                          {overdue ? '🔥 ' : '📅 '}{task.deadline}
+                        </span>
+                      </div>
+
+                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }} onClick={(e) => e.stopPropagation()}>
+                        <span style={{ fontSize: '10.5px', color: 'var(--color-ash)' }}>
+                          {task.origin_meeting ? task.origin_meeting.slice(0, 18) : 'Direct'}
+                        </span>
+                        <select
+                          value={task.status?.includes('Approval') ? 'Pending' : task.status}
+                          onChange={(e) => task.id && handleStatusChange(task.id, e.target.value)}
+                          style={{
+                            background: 'var(--color-surface-subtle)',
+                            color: 'var(--color-ink-black)',
+                            border: '1px solid var(--color-soft-linen)',
+                            borderRadius: '6px',
+                            fontSize: '11px',
+                            padding: '2px 6px',
+                            fontWeight: 700,
+                          }}
+                        >
+                          <option value="Pending">Pending</option>
+                          <option value="In Progress">In Progress</option>
+                          <option value="Blocked">Blocked</option>
+                          <option value="Completed">Completed</option>
+                        </select>
+                      </div>
+                    </div>
+                  );
+                })}
               </div>
             );
           })}
         </div>
       )}
 
-      {/* 7. TIMELINE VIEW */}
+      {/* 5. REAL DATE-BUCKETED TIMELINE VIEW */}
       {viewMode === 'timeline' && (
-        <div style={{ display: 'flex', flexDirection: 'column', gap: '20px', marginBottom: '28px' }}>
-          {['Due Today', 'Due Tomorrow', 'Due This Week', 'Later / Future'].map(group => {
-            const groupTasks = filteredTasks.filter(t => t.status !== 'Completed');
-
-            return (
-              <div key={group} style={{ background: 'var(--color-warm-parchment)', border: '1px solid var(--color-soft-linen)', borderRadius: '12px', padding: '20px' }}>
-                <h4 style={{ fontSize: '16px', fontWeight: 800, color: 'var(--color-ink-black)', marginBottom: '14px' }}>
-                  📅 {group} ({groupTasks.length})
-                </h4>
-                <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, 1fr)', gap: '14px' }}>
-                  {groupTasks.map(task => (
+        <div style={{ display: 'flex', flexDirection: 'column', gap: '16px' }}>
+          {timelineGroups.map((group) => (
+            <div key={group.id} style={{ background: 'var(--color-surface-subtle)', border: '1px solid var(--color-soft-linen)', borderLeft: `4px solid ${group.accent}`, borderRadius: '12px', padding: '16px 20px' }}>
+              <h4 style={{ fontSize: '15px', fontWeight: 800, color: 'var(--color-ink-black)', marginBottom: '12px' }}>
+                {group.title} ({group.tasks.length})
+              </h4>
+              {group.tasks.length === 0 ? (
+                <div style={{ fontSize: '13px', color: 'var(--color-stone)' }}>No open tasks in this window.</div>
+              ) : (
+                <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(280px, 1fr))', gap: '12px' }}>
+                  {group.tasks.map((task) => (
                     <div
                       key={task.id || task.task}
-                      onClick={() => setSelectedTaskForDetails(task)}
-                      style={{ background: '#ffffff', border: '1px solid var(--color-soft-linen)', borderRadius: '10px', padding: '14px', cursor: 'pointer' }}
+                      onClick={() => task.id && setSelectedTaskId(task.id)}
+                      className="task-card-hover"
+                      style={{ background: 'var(--color-paper-white)', border: '1px solid var(--color-soft-linen)', borderRadius: '10px', padding: '13px', cursor: 'pointer' }}
                     >
-                      <div style={{ fontSize: '14px', fontWeight: 700, color: '#171717', marginBottom: '6px' }}>{task.task}</div>
-                      <div style={{ fontSize: '12px', color: 'var(--color-stone)' }}>👤 {task.owner} • 📅 {task.deadline}</div>
+                      <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '11px', fontWeight: 700, marginBottom: '5px' }}>
+                        <span style={{ color: group.accent }}>{task.priority} Priority</span>
+                        <span style={{ color: 'var(--color-stone)' }}>{task.status}</span>
+                      </div>
+                      <div style={{ fontSize: '14px', fontWeight: 700, color: 'var(--color-ink-black)', marginBottom: '6px' }}>{task.task}</div>
+                      <div style={{ fontSize: '12px', color: 'var(--color-stone)' }}>
+                        👤 {task.owner} • 📅 {task.deadline} • ⏱ {task.estimated_hours || 4}h
+                      </div>
                     </div>
                   ))}
                 </div>
-              </div>
-            );
-          })}
+              )}
+            </div>
+          ))}
         </div>
       )}
 
-      {/* 8. COLLAPSIBLE COMPLETED WORK SECTION */}
-      <div style={{ borderTop: '1px solid var(--color-soft-linen)', paddingTop: '20px' }}>
-        <button
-          onClick={() => setShowCompleted(!showCompleted)}
-          className="btn-outline-linen"
-          style={{ width: '100%', justifyContent: 'center', padding: '10px', fontSize: '14px', fontWeight: 600, color: '#166534' }}
+      {/* 6. EXPLAINABLE AI & FULL TASK DETAIL SLIDE-OVER DRAWER */}
+      {selectedTask && (
+        <div
+          style={{
+            position: 'fixed',
+            top: 0,
+            right: 0,
+            bottom: 0,
+            width: '470px',
+            maxWidth: '94vw',
+            background: 'var(--color-paper-white)',
+            boxShadow: '-10px 0 36px rgba(0, 0, 0, 0.28)',
+            zIndex: 3000,
+            display: 'flex',
+            flexDirection: 'column',
+            borderLeft: '1px solid var(--color-soft-linen)',
+            overflowY: 'auto',
+          }}
         >
-          {showCompleted ? '▲ Hide Completed Tasks' : `▼ Show Completed Tasks (${completedTasks})`}
-        </button>
-
-        {showCompleted && (
-          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, 1fr)', gap: '14px', marginTop: '16px' }}>
-            {filteredTasks.filter(t => t.status === 'Completed').map(task => (
-              <div key={task.id || task.task} style={{ background: '#f0fdf4', border: '1px solid #bbf7d0', borderRadius: '10px', padding: '14px', opacity: 0.85 }}>
-                <div style={{ fontSize: '14px', fontWeight: 700, color: '#166534', textDecoration: 'line-through' }}>{task.task}</div>
-                <div style={{ fontSize: '12px', color: '#15803d', marginTop: '4px' }}>✅ Completed by {task.owner}</div>
-              </div>
-            ))}
-          </div>
-        )}
-      </div>
-
-      {/* 9. THE BIGGEST WOW FEATURE: THE AI WHY & TRACEABILITY PANEL (Issues 15 & WOW Feature) */}
-      {selectedTaskForDetails && (
-        <div style={{ position: 'fixed', top: 0, right: 0, bottom: 0, width: '480px', background: '#ffffff', boxShadow: '-8px 0 32px rgba(0, 0, 0, 0.2)', zIndex: 3000, display: 'flex', flexDirection: 'column', borderLeft: '1px solid var(--color-soft-linen)', overflowY: 'auto' }}>
-          <div style={{ padding: '24px', background: '#0f172a', color: '#ffffff', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+          <div style={{ padding: '20px 22px', background: '#0f172a', color: '#ffffff', display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: '12px' }}>
             <div>
-              <div style={{ fontSize: '11px', color: '#38bdf8', fontWeight: 700, textTransform: 'uppercase', letterSpacing: '0.8px' }}>
-                💡 Explainable AI Why Panel
+              <div style={{ fontSize: '11px', color: '#38bdf8', fontWeight: 700, textTransform: 'uppercase' }}>
+                💡 Task Traceability & Editor
               </div>
-              <h3 style={{ fontSize: '18px', fontWeight: 800, margin: '2px 0 0 0', color: '#ffffff' }}>
-                {selectedTaskForDetails.task}
-              </h3>
+              <h3 style={{ fontSize: '17px', fontWeight: 800, margin: '4px 0 0 0' }}>{selectedTask.task}</h3>
             </div>
-            <button onClick={() => setSelectedTaskForDetails(null)} style={{ background: 'transparent', border: 'none', color: '#94a3b8', fontSize: '20px', cursor: 'pointer' }}>
+            <button onClick={() => setSelectedTaskId(null)} style={{ background: 'transparent', color: '#94a3b8', fontSize: '18px' }}>
               ✕
             </button>
           </div>
 
-          <div style={{ padding: '24px', display: 'flex', flexDirection: 'column', gap: '20px' }}>
-            
-            {/* 1. Why Was This Extracted? */}
-            <div style={{ background: '#eff6ff', border: '1px solid #bfdbfe', borderRadius: '12px', padding: '16px' }}>
-              <div style={{ fontSize: '12px', fontWeight: 800, color: '#1e40af', textTransform: 'uppercase', marginBottom: '6px' }}>
-                🔍 Why Was This Extracted?
+          <div style={{ padding: '20px', display: 'flex', flexDirection: 'column', gap: '16px' }}>
+            {/* Quick Inline Edit Controls */}
+            <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '10px' }}>
+              <div>
+                <label style={{ fontSize: '11px', fontWeight: 700, color: 'var(--color-stone)' }}>Owner</label>
+                <input
+                  type="text"
+                  defaultValue={selectedTask.owner}
+                  key={`owner-${selectedTask.id}-${selectedTask.owner}`}
+                  onBlur={(e) => e.target.value !== selectedTask.owner && handleUpdateSelectedField('owner', e.target.value)}
+                  style={{ width: '100%', padding: '7px 10px', borderRadius: '7px', border: '1px solid var(--color-border-strong)', background: 'var(--color-surface-subtle)', color: 'var(--color-ink-black)', fontSize: '13px', fontWeight: 600 }}
+                />
               </div>
-              <p style={{ fontSize: '13px', color: '#1e3a5f', lineHeight: 1.55, margin: 0 }}>
-                Classified as <strong>Action Item</strong> by Stage 1 Intent Classifier because it contains a clear future task directive (*"finish/improve/verify"*), excluding status updates or greetings.
-              </p>
+              <div>
+                <label style={{ fontSize: '11px', fontWeight: 700, color: 'var(--color-stone)' }}>Deadline</label>
+                <input
+                  type="date"
+                  value={selectedTask.deadline}
+                  onChange={(e) => handleUpdateSelectedField('deadline', e.target.value)}
+                  style={{ width: '100%', padding: '7px 10px', borderRadius: '7px', border: '1px solid var(--color-border-strong)', background: 'var(--color-surface-subtle)', color: 'var(--color-ink-black)', fontSize: '13px', fontWeight: 600 }}
+                />
+              </div>
+              <div>
+                <label style={{ fontSize: '11px', fontWeight: 700, color: 'var(--color-stone)' }}>Status</label>
+                <select
+                  value={selectedTask.status?.includes('Approval') ? 'Pending' : selectedTask.status}
+                  onChange={(e) => handleUpdateSelectedField('status', e.target.value)}
+                  style={{ width: '100%', padding: '7px 10px', borderRadius: '7px', border: '1px solid var(--color-border-strong)', background: 'var(--color-surface-subtle)', color: 'var(--color-ink-black)', fontSize: '13px', fontWeight: 700 }}
+                >
+                  <option value="Pending">Pending</option>
+                  <option value="In Progress">In Progress</option>
+                  <option value="Blocked">Blocked</option>
+                  <option value="Completed">Completed</option>
+                </select>
+              </div>
+              <div>
+                <label style={{ fontSize: '11px', fontWeight: 700, color: 'var(--color-stone)' }}>Priority</label>
+                <select
+                  value={selectedTask.priority}
+                  onChange={(e) => handleUpdateSelectedField('priority', e.target.value)}
+                  style={{ width: '100%', padding: '7px 10px', borderRadius: '7px', border: '1px solid var(--color-border-strong)', background: 'var(--color-surface-subtle)', color: 'var(--color-ink-black)', fontSize: '13px', fontWeight: 700 }}
+                >
+                  <option value="High">High</option>
+                  <option value="Medium">Medium</option>
+                  <option value="Low">Low</option>
+                </select>
+              </div>
             </div>
 
-            {/* 2. Verbatim Transcript Sentence & Timestamp */}
-            <div style={{ background: '#f8fafc', border: '1px solid #cbd5e1', borderRadius: '12px', padding: '16px' }}>
-              <div style={{ fontSize: '12px', fontWeight: 800, color: '#334155', textTransform: 'uppercase', marginBottom: '6px' }}>
-                🎙️ Verbatim Meeting Transcript Quote
+            {/* Interactive Subtasks Editor */}
+            <div style={{ background: 'var(--color-surface-subtle)', border: '1px solid var(--color-soft-linen)', borderRadius: '12px', padding: '14px' }}>
+              <div style={{ fontSize: '12px', fontWeight: 800, color: 'var(--color-ink-black)', marginBottom: '10px', textTransform: 'uppercase' }}>
+                ✓ Subtasks ({(selectedTask.subtasks || []).filter((s) => s.completed).length}/{(selectedTask.subtasks || []).length})
               </div>
-              <div style={{ fontSize: '12px', color: '#64748b', fontWeight: 600, marginBottom: '6px' }}>
-                Meeting #18 • Timestamp 13:41 • Speaker: {selectedTaskForDetails.assigned_by || 'Alex'}
+              <div style={{ display: 'flex', flexDirection: 'column', gap: '7px', marginBottom: '10px' }}>
+                {(selectedTask.subtasks || []).map((st) => (
+                  <label key={st.id} style={{ display: 'flex', alignItems: 'center', gap: '8px', fontSize: '13px', color: st.completed ? 'var(--color-ash)' : 'var(--color-ink-black)', textDecoration: st.completed ? 'line-through' : 'none', cursor: 'pointer' }}>
+                    <input type="checkbox" checked={st.completed} onChange={() => handleToggleSubtask(selectedTask, st.id)} />
+                    <span>{st.title}</span>
+                  </label>
+                ))}
               </div>
-              <blockquote style={{ fontSize: '13px', color: '#0f172a', fontStyle: 'italic', background: '#ffffff', padding: '10px 14px', borderRadius: '8px', border: '1px solid #e2e8f0', margin: 0 }}>
-                "{selectedTaskForDetails.context || `${selectedTaskForDetails.assigned_by || 'Alex'}: ${selectedTaskForDetails.owner}, please complete ${selectedTaskForDetails.task} by ${selectedTaskForDetails.deadline}.`}"
+              <div style={{ display: 'flex', gap: '6px' }}>
+                <input
+                  type="text"
+                  placeholder="Add new checklist step..."
+                  value={newSubtaskTitle}
+                  onChange={(e) => setNewSubtaskTitle(e.target.value)}
+                  onKeyDown={(e) => { if (e.key === 'Enter') { e.preventDefault(); handleAddSubtask(selectedTask); } }}
+                  style={{ flex: 1, padding: '6px 10px', borderRadius: '7px', border: '1px solid var(--color-border-strong)', background: 'var(--color-paper-white)', color: 'var(--color-ink-black)', fontSize: '12.5px' }}
+                />
+                <button onClick={() => handleAddSubtask(selectedTask)} className="btn-primary-dark" style={{ padding: '6px 12px', fontSize: '12px' }}>
+                  + Add
+                </button>
+              </div>
+            </div>
+
+            {/* Verbatim Source Traceability */}
+            <div style={{ background: 'var(--color-surface-subtle)', border: '1px solid var(--color-soft-linen)', borderRadius: '12px', padding: '14px' }}>
+              <div style={{ fontSize: '11px', fontWeight: 800, color: '#2563eb', textTransform: 'uppercase', marginBottom: '5px' }}>
+                🎙️ Verbatim Meeting Quote
+              </div>
+              <div style={{ fontSize: '11.5px', color: 'var(--color-stone)', marginBottom: '6px' }}>
+                {selectedTask.origin_meeting || 'Meeting Capture'} {selectedTask.origin_timestamp ? `• ${selectedTask.origin_timestamp}` : ''} • Assigned by {selectedTask.assigned_by || 'Meeting'}
+              </div>
+              <blockquote style={{ fontSize: '13px', color: 'var(--color-ink-black)', fontStyle: 'italic', background: 'var(--color-paper-white)', padding: '9px 12px', borderRadius: '8px', border: '1px solid var(--color-soft-linen)', margin: 0 }}>
+                &ldquo;{selectedTask.origin_transcript_quote || selectedTask.context || selectedTask.task}&rdquo;
               </blockquote>
+              {selectedTask.ai_reason && (
+                <div style={{ fontSize: '12px', color: 'var(--color-stone)', marginTop: '8px' }}>
+                  <strong>AI Reason:</strong> {selectedTask.ai_reason}
+                </div>
+              )}
+              {selectedTask.cross_meeting_note && (
+                <div style={{ fontSize: '12px', color: '#7c3aed', marginTop: '4px', fontWeight: 600 }}>
+                  <strong>Memory Note:</strong> {selectedTask.cross_meeting_note}
+                </div>
+              )}
             </div>
 
-            {/* 3. AI Reasoning */}
-            <div style={{ background: '#fffbe8', border: '1px solid #fde68a', borderRadius: '12px', padding: '16px' }}>
-              <div style={{ fontSize: '12px', fontWeight: 800, color: '#92400e', textTransform: 'uppercase', marginBottom: '6px' }}>
-                🧠 AI Reasoning Breakdown
+            {/* Immutable Audit History */}
+            {selectedTask.history && selectedTask.history.length > 0 && (
+              <div style={{ background: 'var(--color-surface-subtle)', border: '1px solid var(--color-soft-linen)', borderRadius: '12px', padding: '14px' }}>
+                <div style={{ fontSize: '11px', fontWeight: 800, color: 'var(--color-stone)', textTransform: 'uppercase', marginBottom: '8px' }}>
+                  🧾 Immutable Audit Trail ({selectedTask.history.length})
+                </div>
+                <div style={{ display: 'flex', flexDirection: 'column', gap: '6px', maxHeight: '140px', overflowY: 'auto' }}>
+                  {selectedTask.history.slice().reverse().map((h, i) => (
+                    <div key={i} style={{ fontSize: '12px', color: 'var(--color-ink-black)', borderLeft: '2px solid #2563eb', paddingLeft: '8px' }}>
+                      <div><strong>{h.author}:</strong> {h.action}</div>
+                      <div style={{ fontSize: '10.5px', color: 'var(--color-ash)' }}>{h.timestamp}</div>
+                    </div>
+                  ))}
+                </div>
               </div>
-              <ul style={{ fontSize: '13px', color: '#78350f', margin: 0, paddingLeft: '18px', lineHeight: 1.6 }}>
-                <li><strong>Owner Assignment:</strong> {selectedTaskForDetails.owner} (Addressed person in directive).</li>
-                <li><strong>Assigned By:</strong> {selectedTaskForDetails.assigned_by || 'Meeting Speaker'}.</li>
-                <li><strong>Deadline Resolution:</strong> Relative date offset resolved to {selectedTaskForDetails.deadline}.</li>
-                <li><strong>Confidence:</strong> {Math.round((selectedTaskForDetails.confidence || 0.92) * 100)}% Extraction Score.</li>
-              </ul>
-            </div>
+            )}
 
-            {/* 4. Dependencies & Impact */}
-            <div style={{ background: '#fef2f2', border: '1px solid #fecaca', borderRadius: '12px', padding: '16px' }}>
-              <div style={{ fontSize: '12px', fontWeight: 800, color: '#991b1b', textTransform: 'uppercase', marginBottom: '6px' }}>
-                🔗 Dependency Chain & Impact
-              </div>
-              <div style={{ fontSize: '13px', color: '#7f1d1d', fontWeight: 600 }}>
-                Upstream Dependency: <strong>OCR Model Training</strong> ➔ Downstream Impact: <strong>Blocks 3 Beta Releases</strong>
-              </div>
+            {/* Action Buttons */}
+            <div style={{ display: 'flex', gap: '8px' }}>
+              <button onClick={() => handleSendTaskReminder(selectedTask)} className="btn-primary-dark" style={{ flex: 1, justifyContent: 'center' }}>
+                🔔 Schedule Reminder for {selectedTask.owner}
+              </button>
+              <button
+                onClick={() => handleDeleteTask(selectedTask)}
+                style={{ padding: '10px 14px', borderRadius: '8px', background: 'rgba(239,68,68,0.12)', color: '#dc2626', border: '1px solid rgba(239,68,68,0.4)', fontSize: '13px', fontWeight: 700 }}
+              >
+                🗑 Delete
+              </button>
             </div>
-
-            {/* 5. Suggested AI Action */}
-            <button
-              onClick={() => {
-                alert(`Executed AI Action: Notified ${selectedTaskForDetails.owner} via Slack & set automated 24hr reminder!`);
-              }}
-              className="btn-primary-dark"
-              style={{ width: '100%', padding: '14px', fontSize: '14px', fontWeight: 700 }}
-            >
-              ⚡ Suggested Next Step: Notify {selectedTaskForDetails.owner} & Set Reminder
-            </button>
           </div>
         </div>
       )}
 
-      {/* 10. EXPLAINABLE EXECUTION SCORE BREAKDOWN MODAL (Issue 10) */}
-      {showScoreModal && (
-        <div style={{ position: 'fixed', top: 0, left: 0, right: 0, bottom: 0, background: 'rgba(23, 23, 23, 0.4)', backdropFilter: 'blur(4px)', display: 'flex', alignItems: 'center', justifyContent: 'center', zIndex: 3500 }}>
-          <div className="paper-card" style={{ width: '100%', maxWidth: '520px', padding: '28px', borderRadius: '16px' }}>
+      {/* 7. CREATE TASK MODAL */}
+      {showCreateModal && (
+        <div style={{ position: 'fixed', inset: 0, background: 'rgba(15, 23, 42, 0.55)', backdropFilter: 'blur(4px)', display: 'flex', alignItems: 'center', justifyContent: 'center', zIndex: 3500 }}>
+          <form onSubmit={handleCreateTaskSubmit} className="paper-card" style={{ maxWidth: '500px', padding: '26px' }}>
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '16px' }}>
-              <h3 className="heading-md" style={{ fontSize: '22px' }}>📊 Execution Score Breakdown ({executionScore}%)</h3>
-              <button onClick={() => setShowScoreModal(false)} className="btn-outline-linen" style={{ borderRadius: '100px', padding: '4px 10px' }}>
-                ✕ Esc
+              <h3 className="heading-md" style={{ fontSize: '20px' }}>+ Create Execution Task</h3>
+              <button type="button" onClick={() => setShowCreateModal(false)} className="btn-outline-linen">✕</button>
+            </div>
+            <div style={{ display: 'flex', flexDirection: 'column', gap: '12px' }}>
+              <input
+                required
+                placeholder="Task title (e.g. Run production load test)"
+                value={newTaskForm.task}
+                onChange={(e) => setNewTaskForm({ ...newTaskForm, task: e.target.value })}
+                style={{ padding: '10px 12px', borderRadius: '8px', border: '1px solid var(--color-border-strong)', background: 'var(--color-surface-subtle)', color: 'var(--color-ink-black)', fontSize: '14px' }}
+              />
+              <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '10px' }}>
+                <input
+                  required
+                  placeholder="Owner"
+                  value={newTaskForm.owner}
+                  onChange={(e) => setNewTaskForm({ ...newTaskForm, owner: e.target.value })}
+                  style={{ padding: '9px 12px', borderRadius: '8px', border: '1px solid var(--color-border-strong)', background: 'var(--color-surface-subtle)', color: 'var(--color-ink-black)', fontSize: '13px' }}
+                />
+                <input
+                  type="date"
+                  value={newTaskForm.deadline}
+                  onChange={(e) => setNewTaskForm({ ...newTaskForm, deadline: e.target.value })}
+                  style={{ padding: '9px 12px', borderRadius: '8px', border: '1px solid var(--color-border-strong)', background: 'var(--color-surface-subtle)', color: 'var(--color-ink-black)', fontSize: '13px' }}
+                />
+              </div>
+              <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '10px' }}>
+                <select
+                  value={newTaskForm.priority}
+                  onChange={(e) => setNewTaskForm({ ...newTaskForm, priority: e.target.value as any })}
+                  style={{ padding: '9px 12px', borderRadius: '8px', border: '1px solid var(--color-border-strong)', background: 'var(--color-surface-subtle)', color: 'var(--color-ink-black)', fontSize: '13px' }}
+                >
+                  <option value="High">High Priority</option>
+                  <option value="Medium">Medium Priority</option>
+                  <option value="Low">Low Priority</option>
+                </select>
+                <input
+                  type="number"
+                  min={1}
+                  max={40}
+                  value={newTaskForm.estimated_hours}
+                  onChange={(e) => setNewTaskForm({ ...newTaskForm, estimated_hours: Number(e.target.value) || 4 })}
+                  placeholder="Est. Hours"
+                  style={{ padding: '9px 12px', borderRadius: '8px', border: '1px solid var(--color-border-strong)', background: 'var(--color-surface-subtle)', color: 'var(--color-ink-black)', fontSize: '13px' }}
+                />
+              </div>
+              <input
+                placeholder="Depends on (optional)"
+                value={newTaskForm.depends_on}
+                onChange={(e) => setNewTaskForm({ ...newTaskForm, depends_on: e.target.value })}
+                style={{ padding: '9px 12px', borderRadius: '8px', border: '1px solid var(--color-border-strong)', background: 'var(--color-surface-subtle)', color: 'var(--color-ink-black)', fontSize: '13px' }}
+              />
+              <button type="submit" className="btn-primary-dark" style={{ justifyContent: 'center', padding: '12px' }}>
+                Create & Save to SQLite
               </button>
             </div>
+          </form>
+        </div>
+      )}
 
-            <p style={{ fontSize: '14px', color: 'var(--color-stone)', marginBottom: '16px' }}>
-              SmartMeet AI calculates Sprint Velocity and Health using weighted risk metrics:
-            </p>
-
-            <div style={{ display: 'flex', flexDirection: 'column', gap: '10px', marginBottom: '20px' }}>
-              <div style={{ display: 'flex', justifyContent: 'space-between', padding: '10px 14px', background: '#fef2f2', borderRadius: '8px', fontSize: '14px', fontWeight: 600, color: '#991b1b' }}>
-                <span>🔴 Owner Overload Penalty (Emma &gt; 100%)</span>
-                <span>-12 points</span>
-              </div>
-              <div style={{ display: 'flex', justifyContent: 'space-between', padding: '10px 14px', background: '#fffbe8', borderRadius: '8px', fontSize: '14px', fontWeight: 600, color: '#92400e' }}>
-                <span>🟡 High Risk Target Deadline</span>
-                <span>-10 points</span>
-              </div>
-              <div style={{ display: 'flex', justifyContent: 'space-between', padding: '10px 14px', background: '#f0fdf4', borderRadius: '8px', fontSize: '14px', fontWeight: 600, color: '#166534' }}>
-                <span>✅ Completed Milestones Bonus</span>
-                <span>+6 points</span>
-              </div>
-              <div style={{ display: 'flex', justifyContent: 'space-between', padding: '10px 14px', background: '#eff6ff', borderRadius: '8px', fontSize: '14px', fontWeight: 600, color: '#1e40af' }}>
-                <span>🔵 Zero Blocked Security Tasks</span>
-                <span>+8 points</span>
-              </div>
+      {/* 8. EXPLAINABLE EXECUTION SCORE BREAKDOWN MODAL */}
+      {showScoreModal && (
+        <div style={{ position: 'fixed', inset: 0, background: 'rgba(15, 23, 42, 0.55)', backdropFilter: 'blur(4px)', display: 'flex', alignItems: 'center', justifyContent: 'center', zIndex: 3500 }}>
+          <div className="paper-card" style={{ maxWidth: '500px', padding: '26px' }}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '14px' }}>
+              <h3 className="heading-md" style={{ fontSize: '20px' }}>📊 Execution Score Breakdown ({scoreBreakdown.total}%)</h3>
+              <button onClick={() => setShowScoreModal(false)} className="btn-outline-linen">✕</button>
             </div>
-
-            <button onClick={() => setShowScoreModal(false)} className="btn-primary-dark" style={{ width: '100%', padding: '12px' }}>
-              Close Score Breakdown
+            <p style={{ fontSize: '13px', color: 'var(--color-stone)', marginBottom: '14px' }}>
+              Computed dynamically from your live SQLite tasks (Baseline: 70 pts):
+            </p>
+            <div style={{ display: 'flex', flexDirection: 'column', gap: '8px', marginBottom: '18px' }}>
+              {scoreBreakdown.items.map((it, idx) => (
+                <div
+                  key={idx}
+                  style={{
+                    display: 'flex',
+                    justifyContent: 'space-between',
+                    padding: '10px 12px',
+                    borderRadius: '8px',
+                    fontSize: '13px',
+                    fontWeight: 600,
+                    background: it.tone === 'good' ? 'rgba(16,185,129,0.12)' : it.tone === 'bad' ? 'rgba(239,68,68,0.12)' : 'rgba(245,158,11,0.14)',
+                    color: it.tone === 'good' ? '#059669' : it.tone === 'bad' ? '#dc2626' : '#d97706',
+                  }}
+                >
+                  <span>{it.label}</span>
+                  <span>{it.delta >= 0 ? `+${it.delta}` : it.delta} pts</span>
+                </div>
+              ))}
+            </div>
+            <button onClick={() => setShowScoreModal(false)} className="btn-primary-dark" style={{ width: '100%', justifyContent: 'center' }}>
+              Close
             </button>
           </div>
         </div>

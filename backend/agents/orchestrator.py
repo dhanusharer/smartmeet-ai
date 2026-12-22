@@ -1,4 +1,4 @@
-from models import MeetingInput, ValidatedTaskList, SummaryOutput
+from models import MeetingInput
 from agents.speech_agent import SpeechAgent
 from agents.summary_agent import SummaryAgent
 from agents.action_agent import ActionAgent
@@ -7,9 +7,11 @@ from agents.deadline_agent import DeadlineAgent
 from agents.priority_agent import PriorityAgent
 from agents.validation_agent import ValidationAgent
 from agents.cross_meeting_agent import CrossMeetingAgent
+from agents.meeting_intelligence_agent import MeetingIntelligenceAgent
+
 
 class MultiAgentOrchestrator:
-    """Manager / Dispatcher Agent orchestrating sequential and parallel agent execution."""
+    """Manager / Dispatcher Agent orchestrating the 10-stage meeting intelligence pipeline."""
 
     def __init__(self):
         self.speech_agent = SpeechAgent()
@@ -20,34 +22,70 @@ class MultiAgentOrchestrator:
         self.priority_agent = PriorityAgent()
         self.validation_agent = ValidationAgent()
         self.cross_meeting_agent = CrossMeetingAgent()
+        self.meeting_intelligence_agent = MeetingIntelligenceAgent()
 
     def run_pipeline(self, input_data: MeetingInput) -> dict:
-        # Step 1: Speech-to-Text & Diarization
+        meeting_title = input_data.title or "Interactive Meeting Capture"
+
+        # Step 1: Speech Normalization, Diarization & Speaker Analytics
         speech_output = self.speech_agent.process(input_data)
 
-        # Step 2: Parallel execution (Summary & Action Extraction)
+        # Step 2: Parallel Categorized Summarization & Action Extraction
         summary_output = self.summary_agent.process(speech_output)
         raw_task_list = self.action_agent.process(speech_output)
 
-        # Step 3: Sequential task enrichment
+        # Step 3: Sequential Task Enrichment (Owner -> Deadline -> Priority/Effort/Subtasks)
         owner_tasks = self.owner_agent.process(raw_task_list, speech_output)
         deadline_tasks = self.deadline_agent.process(owner_tasks, speech_output)
         enriched_tasks = self.priority_agent.process(deadline_tasks, speech_output)
 
-        # Step 4: Validation & Confidence scoring
+        # Attach meeting origin title
+        for t in enriched_tasks:
+            t.origin_meeting = meeting_title
+
+        # Step 4: Validation, Deduplication & Confidence Calibration
         validated_list = self.validation_agent.process(enriched_tasks)
 
-        # Step 5: Cross-Meeting Intelligence reconciliation
+        # Step 5: Cross-Meeting Intelligence Reconciliation & Memory Matching
         reconciled_list = self.cross_meeting_agent.reconcile(validated_list)
+        memory_matches = self.cross_meeting_agent.find_memory_matches_for_transcript(
+            meeting_title, speech_output.transcript
+        )
+
+        # Update commitment counts on speaker_stats
+        commitment_counts = {}
+        for t in reconciled_list.tasks:
+            if t.owner:
+                commitment_counts[t.owner.lower()] = commitment_counts.get(t.owner.lower(), 0) + 1
+        for stat in speech_output.speaker_stats:
+            stat.commitments = commitment_counts.get(stat.speaker.lower(), 0)
+
+        # Step 6: Meeting Health Score, Sentiment, Follow-up Agenda & Digest
+        intel = self.meeting_intelligence_agent.analyze(
+            title=meeting_title,
+            speech=speech_output,
+            summary=summary_output,
+            tasks=reconciled_list.tasks,
+        )
 
         return {
             "transcript": speech_output.transcript,
             "speakers": speech_output.speakers,
+            "speaker_stats": [s.model_dump() for s in speech_output.speaker_stats],
+            "estimated_duration_minutes": speech_output.estimated_duration_minutes,
             "summary": summary_output.summary,
             "decisions": summary_output.decisions,
             "risks": summary_output.risks,
             "completed_work": summary_output.completed_work,
+            "questions": summary_output.questions,
+            "health_score": intel["health_score"],
+            "health_breakdown": intel["health_breakdown"],
+            "sentiment_label": intel["sentiment_label"],
+            "sentiment_score": intel["sentiment_score"],
+            "followup_agenda": intel["followup_agenda"],
+            "followup_digest": intel["followup_digest"],
+            "memory_matches": memory_matches,
             "validation_status": reconciled_list.status,
             "overall_confidence": reconciled_list.overall_confidence,
-            "tasks": [t.dict() for t in reconciled_list.tasks]
+            "tasks": [t.model_dump() for t in reconciled_list.tasks],
         }
