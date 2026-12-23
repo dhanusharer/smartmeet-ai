@@ -11,6 +11,8 @@ interface HeaderProps {
   onToggleTheme: () => void;
   onOpenSearch: () => void;
   onOpenCopilot?: () => void;
+  onOpenPreBrief?: () => void;
+  onOpenStudio?: () => void;
 }
 
 export const Header: React.FC<HeaderProps> = ({
@@ -23,6 +25,8 @@ export const Header: React.FC<HeaderProps> = ({
   onToggleTheme,
   onOpenSearch,
   onOpenCopilot,
+  onOpenPreBrief,
+  onOpenStudio,
 }) => {
   const openTasks = stats ? stats.pending_tasks + stats.blocked_tasks : 0;
 
@@ -30,7 +34,7 @@ export const Header: React.FC<HeaderProps> = ({
     <nav className="floating-nav-pill">
       {/* Brand Logo & Live API Pill */}
       <div
-        style={{ display: 'flex', alignItems: 'center', gap: '10px', cursor: 'pointer' }}
+        style={{ display: 'flex', alignItems: 'center', gap: '8px', cursor: 'pointer' }}
         onClick={() => setActiveTab('capture')}
       >
         <div
@@ -49,23 +53,23 @@ export const Header: React.FC<HeaderProps> = ({
         >
           S
         </div>
-        <span style={{ fontSize: '17px', fontWeight: 800, color: 'var(--color-ink-black)', letterSpacing: '-0.5px' }}>
+        <span style={{ fontSize: '16.5px', fontWeight: 800, color: 'var(--color-ink-black)', letterSpacing: '-0.5px' }}>
           SmartMeet AI
         </span>
         <span
           style={{
             fontSize: '11px',
-            background: 'linear-gradient(135deg, #2563eb, #1d4ed8)',
+            background: 'linear-gradient(135deg, #2563eb, #7c3aed)',
             color: '#ffffff',
             padding: '2px 8px',
             borderRadius: '100px',
             fontWeight: 700,
           }}
         >
-          v3.0
+          v4.0
         </span>
         <span
-          title={apiOnline ? 'Connected to live FastAPI + SQLite backend' : 'Running in offline fallback mode'}
+          title={apiOnline ? `Connected (${stats?.engine_label || 'Local 11-Agent Engine'})` : 'Offline fallback'}
           style={{
             display: 'inline-flex',
             alignItems: 'center',
@@ -97,7 +101,7 @@ export const Header: React.FC<HeaderProps> = ({
           { id: 'capture', label: '1. Capture' },
           { id: 'approval', label: `2. Approval${pendingCount > 0 ? ` (${pendingCount})` : ''}` },
           { id: 'board', label: `3. Board${openTasks > 0 ? ` (${openTasks})` : ''}` },
-          { id: 'intelligence', label: '4. Memory' },
+          { id: 'intelligence', label: '4. Memory & Graph' },
           { id: 'analytics', label: '5. Analytics' },
         ].map((tab, idx) => {
           const isActive = activeTab === tab.id;
@@ -112,15 +116,11 @@ export const Header: React.FC<HeaderProps> = ({
               key={tab.id}
               onClick={() => setActiveTab(tab.id)}
               style={{
-                padding: '7px 14px',
+                padding: '7px 13px',
                 borderRadius: '100px',
                 fontSize: '13px',
                 fontWeight: isActive ? 700 : 500,
-                color: isActive
-                  ? '#ffffff'
-                  : isDone
-                  ? '#10b981'
-                  : 'var(--color-ink-black)',
+                color: isActive ? '#ffffff' : isDone ? '#10b981' : 'var(--color-ink-black)',
                 background: isActive
                   ? (theme === 'dark' ? '#2563eb' : '#0f172a')
                   : isDone
@@ -137,12 +137,34 @@ export const Header: React.FC<HeaderProps> = ({
       </div>
 
       {/* Right Controls */}
-      <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+      <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
+        {onOpenPreBrief && (
+          <button
+            onClick={onOpenPreBrief}
+            className="btn-outline-linen"
+            title="Pre-Meeting Intelligence Dossier"
+            style={{ padding: '6px 11px', borderRadius: '100px', fontSize: '12.5px' }}
+          >
+            📋 Prep
+          </button>
+        )}
+
+        {onOpenStudio && (
+          <button
+            onClick={onOpenStudio}
+            className="btn-outline-linen"
+            title="Hybrid LLM, Privacy Guard, Cost & Webhooks Studio"
+            style={{ padding: '6px 11px', borderRadius: '100px', fontSize: '12.5px' }}
+          >
+            ⚙️ Studio
+          </button>
+        )}
+
         <button
           onClick={onToggleTheme}
           className="btn-outline-linen"
           title="Switch Light / Dark Studio Theme"
-          style={{ padding: '6px 11px', borderRadius: '100px', fontSize: '13px' }}
+          style={{ padding: '6px 10px', borderRadius: '100px', fontSize: '13px' }}
         >
           {theme === 'dark' ? '☀️' : '🌙'}
         </button>
@@ -153,9 +175,9 @@ export const Header: React.FC<HeaderProps> = ({
             className="btn-primary-dark"
             title="Open AI Execution Copilot (Ctrl+J)"
             style={{
-              padding: '7px 14px',
+              padding: '7px 13px',
               borderRadius: '100px',
-              fontSize: '13px',
+              fontSize: '12.5px',
               fontWeight: 700,
               background: 'linear-gradient(135deg, #0f172a 0%, #1e3a8a 100%)',
               color: '#ffffff',
@@ -170,7 +192,7 @@ export const Header: React.FC<HeaderProps> = ({
           onClick={onOpenSearch}
           className="btn-outline-linen"
           title="Search Meetings, Decisions & Tasks (Ctrl+K)"
-          style={{ padding: '7px 13px', borderRadius: '100px', fontSize: '13px' }}
+          style={{ padding: '6px 11px', borderRadius: '100px', fontSize: '12.5px' }}
         >
           🔍 <span style={{ opacity: 0.75, fontSize: '11px' }}>⌘K</span>
         </button>

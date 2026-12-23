@@ -1,8 +1,8 @@
 <div align="center">
 
-<img src="https://img.shields.io/badge/🧠_SmartMeet_AI-v3.0-000000?style=for-the-badge&labelColor=000000" alt="SmartMeet AI v3.0" />
+<img src="https://img.shields.io/badge/🧠_SmartMeet_AI-v4.0-000000?style=for-the-badge&labelColor=000000" alt="SmartMeet AI v4.0" />
 
-# SmartMeet AI v3.0
+# SmartMeet AI v4.0
 
 ### Autonomous Multi-Agent Meeting Intelligence, Organizational Memory & Execution Operating System
 
@@ -1020,10 +1020,10 @@ Unlike cloud SaaS meeting bots that stream confidential boardroom audio and prop
 | Release | Milestone | Status |
 |---|---|---|
 | **v3.0** | 11-Agent Engine, Explainable Health Score & Sentiment, Speaker Talk-Time, Drag-and-Drop Kanban, Decision Lifecycle, Live SQLite Copilot (`⌘J`) & RAG Search (`⌘K`), VTT/SRT Upload, Dark Mode, SVG Analytics, `.md`/`.ics` Exports | ✅ **Shipped** |
-| **v3.1** | Optional Hybrid LLM Mode (plug-in Gemini / OpenAI API enhancer with deterministic local fallback) | 🔜 Planned |
-| **v3.2** | Bidirectional WebSockets for sub-100ms live caption streaming + Live Slack/Jira OAuth webhooks | 🔜 Planned |
-| **v3.3** | Zoom & Microsoft Teams caption adapters + Multilingual NLP lexicons (Spanish, Hindi, German, French) | 🔬 Research |
-| **v4.0** | Multi-tenant PostgreSQL + pgvector semantic embeddings, Enterprise SSO (SAML/OIDC) & RBAC | 📋 Backlog |
+| **v4.0** | **Interactive SVG Knowledge Graph (Graph-RAG)**, **Pre-Meeting Intelligence Dossier**, **Granola-Style Private Steering Notes**, **WebSocket Live Meeting Coach & Burn-Rate Cost/ROI (CHBAE) Calculator**, **Optional Hybrid LLM Mode (Gemini / OpenAI / Local Ollama) + Enterprise PII Redaction Guard**, **Outbound Webhook Studio (Slack/Discord/Teams/Custom)**, **Team Accountability Scorecards**, **Side-by-Side Meeting Diff** & **Print-to-PDF Executive Reports** (47 FastAPI Routes) | ✅ **Shipped** |
+| **v4.1** | Live two-way OAuth sync for Jira / Linear / Google Calendar & voice-triggered in-meeting commands | 🔜 Planned |
+| **v4.2** | Zoom & Microsoft Teams caption adapters + Multilingual NLP lexicons (Spanish, Hindi, German, French) | 🔬 Research |
+| **v5.0** | Multi-tenant PostgreSQL + pgvector semantic embeddings, Enterprise SSO (SAML/OIDC) & RBAC | 📋 Backlog |
 
 ---
 

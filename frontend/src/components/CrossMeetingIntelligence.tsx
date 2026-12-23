@@ -1,16 +1,19 @@
-import React, { useState } from 'react';
-import { CrossMeetingRecap, MeetingRecord, DecisionRecord } from '../types';
+import React, { useState, useEffect } from 'react';
+import { CrossMeetingRecap, MeetingRecord, DecisionRecord, KnowledgeGraphData, MeetingCompareData } from '../types';
 import {
   updateDecisionStatus,
   reuseDecision,
   rebalanceWorkload,
   getMeetingMarkdownUrl,
+  compareMeetings,
 } from '../services/api';
+import { KnowledgeGraph } from './KnowledgeGraph';
 
 interface CrossMeetingIntelligenceProps {
   recap: CrossMeetingRecap | null;
   meetings: MeetingRecord[];
   decisions: DecisionRecord[];
+  knowledgeGraph: KnowledgeGraphData | null;
   onRefresh: () => Promise<void> | void;
   onNotify: (type: 'success' | 'info' | 'warning' | 'error', title: string, detail?: string) => void;
 }
@@ -19,12 +22,49 @@ export const CrossMeetingIntelligence: React.FC<CrossMeetingIntelligenceProps> =
   recap,
   meetings,
   decisions,
+  knowledgeGraph,
   onRefresh,
   onNotify,
 }) => {
+  const [subView, setSubView] = useState<'hub' | 'graph' | 'diff'>('hub');
   const [showChangesSummary, setShowChangesSummary] = useState<boolean>(true);
   const [showAllMeetings, setShowAllMeetings] = useState<boolean>(false);
   const [selectedMeeting, setSelectedMeeting] = useState<MeetingRecord | null>(null);
+
+  // Side-by-Side Meeting Diff State (v4.0)
+  const [compareA, setCompareA] = useState<string>('');
+  const [compareB, setCompareB] = useState<string>('');
+  const [diffResult, setDiffResult] = useState<MeetingCompareData | null>(null);
+  const [diffLoading, setDiffLoading] = useState<boolean>(false);
+
+  useEffect(() => {
+    if (meetings.length >= 2 && !compareA && !compareB) {
+      setCompareA(meetings[1].id);
+      setCompareB(meetings[0].id);
+    }
+  }, [meetings, compareA, compareB]);
+
+  const handleRunCompare = async () => {
+    if (!compareA || !compareB || compareA === compareB) {
+      onNotify('warning', 'Select Two Different Meetings', 'Choose two distinct meetings to compare.');
+      return;
+    }
+    setDiffLoading(true);
+    try {
+      const res = await compareMeetings(compareA, compareB);
+      setDiffResult(res);
+    } catch (err: any) {
+      onNotify('error', 'Comparison Failed', err?.message);
+    } finally {
+      setDiffLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    if (subView === 'diff' && compareA && compareB && compareA !== compareB && !diffResult) {
+      handleRunCompare();
+    }
+  }, [subView, compareA, compareB]);
 
   const repeatedBlockers = recap?.repeated_blockers || [];
   const ownerStats = recap?.overdue_by_owner || [];
@@ -100,6 +140,100 @@ export const CrossMeetingIntelligence: React.FC<CrossMeetingIntelligenceProps> =
         </div>
       </div>
 
+      {/* v4.0 SUB-VIEW SWITCHER: HUB vs INTERACTIVE KNOWLEDGE GRAPH vs MEETING DIFF */}
+      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '10px', marginBottom: '18px' }}>
+        <div style={{ display: 'flex', gap: '6px', background: 'var(--color-surface-subtle)', padding: '4px', borderRadius: '10px', border: '1px solid var(--color-soft-linen)' }}>
+          {[
+            { id: 'hub', label: '🧠 Memory & Decision Hub' },
+            { id: 'graph', label: `🕸️ Knowledge Graph (${knowledgeGraph?.stats?.total_nodes ?? 0})` },
+            { id: 'diff', label: '⚖️ Compare 2 Meetings (Diff)' },
+          ].map((v) => (
+            <button
+              key={v.id}
+              onClick={() => setSubView(v.id as any)}
+              style={{
+                padding: '7px 14px', borderRadius: '7px', fontSize: '13px', fontWeight: 700,
+                background: subView === v.id ? '#2563eb' : 'transparent',
+                color: subView === v.id ? '#ffffff' : 'var(--color-ink-black)',
+              }}
+            >
+              {v.label}
+            </button>
+          ))}
+        </div>
+      </div>
+
+      {/* KNOWLEDGE GRAPH VIEW (v4.0) */}
+      {subView === 'graph' && (
+        <KnowledgeGraph graph={knowledgeGraph} onRefresh={onRefresh} />
+      )}
+
+      {/* SIDE-BY-SIDE MEETING DIFF VIEW (v4.0) */}
+      {subView === 'diff' && (
+        <div className="fade-up">
+          <div style={{ display: 'flex', gap: '10px', alignItems: 'center', flexWrap: 'wrap', marginBottom: '18px', background: 'var(--color-surface-subtle)', padding: '14px', borderRadius: '12px', border: '1px solid var(--color-soft-linen)' }}>
+            <select value={compareA} onChange={(e) => { setCompareA(e.target.value); setDiffResult(null); }} style={{ flex: 1, minWidth: '220px', padding: '9px 12px', borderRadius: '8px', border: '1px solid var(--color-border-strong)', background: 'var(--color-paper-white)', color: 'var(--color-ink-black)', fontSize: '13px', fontWeight: 600 }}>
+              {meetings.map((m) => <option key={m.id} value={m.id}>Baseline (A): {m.title} ({m.date})</option>)}
+            </select>
+            <span style={{ fontWeight: 800, color: '#2563eb' }}>VS</span>
+            <select value={compareB} onChange={(e) => { setCompareB(e.target.value); setDiffResult(null); }} style={{ flex: 1, minWidth: '220px', padding: '9px 12px', borderRadius: '8px', border: '1px solid var(--color-border-strong)', background: 'var(--color-paper-white)', color: 'var(--color-ink-black)', fontSize: '13px', fontWeight: 600 }}>
+              {meetings.map((m) => <option key={m.id} value={m.id}>Target (B): {m.title} ({m.date})</option>)}
+            </select>
+            <button onClick={handleRunCompare} disabled={diffLoading} className="btn-primary-dark">
+              {diffLoading ? 'Comparing...' : '⚖️ Compare'}
+            </button>
+          </div>
+
+          {diffResult && (
+            <div style={{ display: 'flex', flexDirection: 'column', gap: '16px' }}>
+              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(4, 1fr)', gap: '12px' }}>
+                <div style={{ background: 'var(--color-surface-subtle)', padding: '14px', borderRadius: '10px', border: '1px solid var(--color-soft-linen)', textAlign: 'center' }}>
+                  <div style={{ fontSize: '11px', color: 'var(--color-stone)', fontWeight: 700 }}>Health Score Delta</div>
+                  <div style={{ fontSize: '24px', fontWeight: 900, color: diffResult.diff.health_delta >= 0 ? '#059669' : '#dc2626' }}>
+                    {diffResult.diff.health_delta >= 0 ? `+${diffResult.diff.health_delta}%` : `${diffResult.diff.health_delta}%`}
+                  </div>
+                </div>
+                <div style={{ background: 'var(--color-surface-subtle)', padding: '14px', borderRadius: '10px', border: '1px solid var(--color-soft-linen)', textAlign: 'center' }}>
+                  <div style={{ fontSize: '11px', color: 'var(--color-stone)', fontWeight: 700 }}>Semantic Overlap</div>
+                  <div style={{ fontSize: '24px', fontWeight: 900, color: '#2563eb' }}>{diffResult.diff.similarity_percent}%</div>
+                </div>
+                <div style={{ background: 'var(--color-surface-subtle)', padding: '14px', borderRadius: '10px', border: '1px solid var(--color-soft-linen)', textAlign: 'center' }}>
+                  <div style={{ fontSize: '11px', color: 'var(--color-stone)', fontWeight: 700 }}>Risks Resolved</div>
+                  <div style={{ fontSize: '24px', fontWeight: 900, color: '#059669' }}>{diffResult.diff.resolved_risks.length}</div>
+                </div>
+                <div style={{ background: 'var(--color-surface-subtle)', padding: '14px', borderRadius: '10px', border: '1px solid var(--color-soft-linen)', textAlign: 'center' }}>
+                  <div style={{ fontSize: '11px', color: 'var(--color-stone)', fontWeight: 700 }}>Persistent / New Risks</div>
+                  <div style={{ fontSize: '24px', fontWeight: 900, color: '#d97706' }}>{diffResult.diff.persistent_risks.length} / {diffResult.diff.new_risks.length}</div>
+                </div>
+              </div>
+
+              <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '14px' }}>
+                {[diffResult.meeting_a, diffResult.meeting_b].map((m, idx) => (
+                  <div key={m.id} style={{ background: 'var(--color-surface-subtle)', border: '1px solid var(--color-soft-linen)', borderRadius: '12px', padding: '16px' }}>
+                    <div style={{ fontSize: '11px', fontWeight: 800, color: idx === 0 ? '#64748b' : '#2563eb', textTransform: 'uppercase' }}>
+                      {idx === 0 ? 'Baseline Meeting (A)' : 'Comparison Meeting (B)'} • {m.date}
+                    </div>
+                    <div style={{ fontSize: '16px', fontWeight: 800, color: 'var(--color-ink-black)', margin: '4px 0 8px 0' }}>{m.title}</div>
+                    <div style={{ fontSize: '12px', color: 'var(--color-stone)', marginBottom: '10px' }}>
+                      Health: <strong>{m.health_score}%</strong> • Tone: <strong>{m.sentiment}</strong> • Tasks: <strong>{m.tasks_count}</strong> • ROI: <strong>{m.roi_score}%</strong>
+                    </div>
+                    <div style={{ fontSize: '12px', fontWeight: 700, color: '#2563eb', marginBottom: '4px' }}>Decisions ({m.decisions.length})</div>
+                    <ul style={{ paddingLeft: '16px', fontSize: '12.5px', color: 'var(--color-ink-black)', marginBottom: '10px' }}>
+                      {(m.decisions.length ? m.decisions : ['None']).map((d, i) => <li key={i}>{d}</li>)}
+                    </ul>
+                    <div style={{ fontSize: '12px', fontWeight: 700, color: '#dc2626', marginBottom: '4px' }}>Risks ({m.risks.length})</div>
+                    <ul style={{ paddingLeft: '16px', fontSize: '12.5px', color: 'var(--color-ink-black)' }}>
+                      {(m.risks.length ? m.risks : ['None']).map((r, i) => <li key={i}>{r}</li>)}
+                    </ul>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+        </div>
+      )}
+
+      {subView === 'hub' && (<>
       {/* 2. REAL SEMANTIC MEMORY RECALL & KNOWLEDGE REUSE */}
       {memoryMatches.length > 0 && (
         <div style={{ background: 'rgba(2, 132, 199, 0.08)', border: '1px solid rgba(56, 189, 248, 0.45)', borderRadius: '14px', padding: '18px 22px', marginBottom: '22px' }}>
@@ -393,6 +527,7 @@ export const CrossMeetingIntelligence: React.FC<CrossMeetingIntelligenceProps> =
           </div>
         ))}
       </div>
+      </>)}
 
       {/* MEETING DETAIL MODAL */}
       {selectedMeeting && (

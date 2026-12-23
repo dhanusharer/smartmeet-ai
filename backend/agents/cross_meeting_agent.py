@@ -412,3 +412,247 @@ class CrossMeetingAgent:
             f"Decision Stability stands at {decision_stability}% across {len(meetings)} indexed meeting(s)."
         )
         return insights
+
+    # ===================== v4.0 GRAPH-RAG, DIFF & ACCOUNTABILITY =====================
+
+    def build_knowledge_graph(self) -> Dict[str, Any]:
+        """Construct live Organizational Knowledge Graph (Meetings, People, Decisions, Tasks, Blockers)."""
+        meetings = database.get_all_meetings()
+        tasks = database.get_all_tasks()
+        decisions = database.get_all_decisions()
+        blockers = self._mine_recurring_blockers(meetings, tasks)
+
+        nodes: Dict[str, Dict[str, Any]] = {}
+        edges: List[Dict[str, Any]] = []
+        edge_keys = set()
+
+        def add_node(nid: str, label: str, ntype: str, meta: Dict[str, Any]):
+            if nid not in nodes:
+                nodes[nid] = {"id": nid, "label": label, "type": ntype, "meta": meta}
+
+        def add_edge(src: str, tgt: str, relation: str, weight: float = 1.0):
+            key = (src, tgt, relation)
+            if src in nodes and tgt in nodes and key not in edge_keys and src != tgt:
+                edge_keys.add(key)
+                edges.append({"source": src, "target": tgt, "relation": relation, "weight": weight})
+
+        # 1. Meeting nodes & participating People
+        for m in meetings[:8]:
+            mid = f"meeting:{m['id']}"
+            add_node(mid, m["title"], "meeting", {
+                "date": m.get("date"),
+                "health_score": m.get("health_score", 82),
+                "sentiment": m.get("sentiment_label", "Constructive"),
+                "roi_score": m.get("roi_score", 82),
+                "summary": (m.get("summary") or "")[:140],
+            })
+            for spk in (m.get("speakers") or [])[:6]:
+                pid = f"person:{spk.lower()}"
+                add_node(pid, spk, "person", {"role": "Participant / Owner"})
+                add_edge(pid, mid, "PARTICIPATED_IN", 1.0)
+
+        # 2. Decision nodes linked to Meetings & Owners
+        for d in decisions[:10]:
+            did = f"decision:{d['id']}"
+            add_node(did, d["title"], "decision", {
+                "status": d.get("status", "Approved"),
+                "reused_count": d.get("reused_count", 0),
+                "impact": d.get("impact", ""),
+                "meeting_title": d.get("meeting_title", ""),
+            })
+            if d.get("meeting_id"):
+                add_edge(did, f"meeting:{d['meeting_id']}", "DECIDED_IN", 1.2)
+            if d.get("owner") and d["owner"] != "Team":
+                pid = f"person:{d['owner'].lower()}"
+                add_node(pid, d["owner"], "person", {"role": "Decision Owner"})
+                add_edge(pid, did, "CHAMPIONED", 1.0)
+
+        # 3. Task nodes linked to Meetings & Owners
+        for t in tasks[:14]:
+            tid = f"task:{t['id']}"
+            add_node(tid, t["task"], "task", {
+                "status": t.get("status"),
+                "priority": t.get("priority"),
+                "deadline": t.get("deadline"),
+                "owner": t.get("owner"),
+                "hours": t.get("estimated_hours", 4),
+            })
+            if t.get("meeting_id"):
+                add_edge(f"meeting:{t['meeting_id']}", tid, "GENERATED", 1.0)
+            if t.get("owner") and t["owner"] not in {"Unassigned", "Team"}:
+                pid = f"person:{t['owner'].lower()}"
+                add_node(pid, t["owner"], "person", {"role": "Task Owner"})
+                add_edge(tid, pid, "OWNED_BY", 1.1)
+
+        # 4. Recurring Blocker nodes linked to Meetings & Blocked tasks
+        for idx, b in enumerate(blockers[:5]):
+            bid = f"blocker:b-{idx}"
+            add_node(bid, b["topic"], "blocker", {
+                "count": b.get("count", 1),
+                "severity": b.get("severity", "High"),
+                "timeline": b.get("timeline", ""),
+            })
+            b_tokens = _extract_keywords(b["topic"])
+            for m in meetings[:8]:
+                if m["title"] in (b.get("meetings") or []):
+                    add_edge(bid, f"meeting:{m['id']}", "SURFACED_IN", 1.3)
+            for t in tasks[:14]:
+                if t.get("status") == "Blocked":
+                    t_tokens = _extract_keywords(f"{t.get('task', '')} {t.get('depends_on', '')}")
+                    if b_tokens & t_tokens:
+                        add_edge(bid, f"task:{t['id']}", "BLOCKS", 1.5)
+
+        # 5. Semantic similarity edges between Meetings
+        for i in range(min(len(meetings), 6)):
+            m1 = meetings[i]
+            tok1 = _extract_keywords(f"{m1.get('title', '')} {m1.get('summary', '')}")
+            for j in range(i + 1, min(len(meetings), 6)):
+                m2 = meetings[j]
+                tok2 = _extract_keywords(f"{m2.get('title', '')} {m2.get('summary', '')}")
+                shared = tok1 & tok2
+                if len(shared) >= 2:
+                    add_edge(f"meeting:{m1['id']}", f"meeting:{m2['id']}", "SIMILAR_TO", round(len(shared) / 5.0, 2))
+
+        node_list = list(nodes.values())
+        type_counts: Dict[str, int] = {}
+        for n in node_list:
+            type_counts[n["type"]] = type_counts.get(n["type"], 0) + 1
+
+        return {
+            "nodes": node_list,
+            "edges": edges,
+            "stats": {
+                "total_nodes": len(node_list),
+                "total_edges": len(edges),
+                **type_counts,
+            },
+        }
+
+    def compare_meetings(self, meeting_a_id: str, meeting_b_id: str) -> Dict[str, Any]:
+        """Side-by-side structural comparison between any two archived meetings."""
+        m_a = database.get_meeting_by_id(meeting_a_id)
+        m_b = database.get_meeting_by_id(meeting_b_id)
+        if not m_a or not m_b:
+            return {"error": "One or both meetings not found."}
+
+        tasks = database.get_all_tasks()
+        tasks_a = [t for t in tasks if t.get("meeting_id") == meeting_a_id]
+        tasks_b = [t for t in tasks if t.get("meeting_id") == meeting_b_id]
+
+        risks_a = m_a.get("risks", [])
+        risks_b = m_b.get("risks", [])
+        resolved_risks = [r for r in risks_a if not any(len(_extract_keywords(r) & _extract_keywords(rb)) >= 2 for rb in risks_b)]
+        persistent_risks = [r for r in risks_b if any(len(_extract_keywords(r) & _extract_keywords(ra)) >= 2 for ra in risks_a)]
+        new_risks = [r for r in risks_b if r not in persistent_risks]
+
+        speakers_a = set(m_a.get("speakers", []))
+        speakers_b = set(m_b.get("speakers", []))
+
+        tok_a = _extract_keywords(f"{m_a.get('title', '')} {m_a.get('summary', '')} {' '.join(m_a.get('decisions', []))}")
+        tok_b = _extract_keywords(f"{m_b.get('title', '')} {m_b.get('summary', '')} {' '.join(m_b.get('decisions', []))}")
+        shared_topics = sorted(list(tok_a & tok_b))[:8]
+        sim_pct = min(98, int(round((2 * len(tok_a & tok_b) / max(len(tok_a) + len(tok_b), 1)) * 200))) if (tok_a and tok_b) else 0
+
+        health_delta = int(m_b.get("health_score") or 82) - int(m_a.get("health_score") or 82)
+        roi_delta = int(m_b.get("roi_score") or 82) - int(m_a.get("roi_score") or 82)
+
+        return {
+            "meeting_a": {
+                "id": m_a["id"], "title": m_a["title"], "date": m_a["date"],
+                "health_score": m_a.get("health_score", 82), "sentiment": m_a.get("sentiment_label", "Constructive"),
+                "roi_score": m_a.get("roi_score", 82), "estimated_cost": m_a.get("estimated_cost", 0.0),
+                "decisions": m_a.get("decisions", []), "risks": risks_a, "tasks_count": len(tasks_a),
+                "speakers": sorted(list(speakers_a)),
+            },
+            "meeting_b": {
+                "id": m_b["id"], "title": m_b["title"], "date": m_b["date"],
+                "health_score": m_b.get("health_score", 82), "sentiment": m_b.get("sentiment_label", "Constructive"),
+                "roi_score": m_b.get("roi_score", 82), "estimated_cost": m_b.get("estimated_cost", 0.0),
+                "decisions": m_b.get("decisions", []), "risks": risks_b, "tasks_count": len(tasks_b),
+                "speakers": sorted(list(speakers_b)),
+            },
+            "diff": {
+                "health_delta": health_delta,
+                "roi_delta": roi_delta,
+                "similarity_percent": sim_pct,
+                "shared_topics": shared_topics,
+                "resolved_risks": resolved_risks,
+                "persistent_risks": persistent_risks,
+                "new_risks": new_risks,
+                "new_participants": sorted(list(speakers_b - speakers_a)),
+                "departed_participants": sorted(list(speakers_a - speakers_b)),
+            },
+        }
+
+    def compute_owner_accountability(self) -> Dict[str, Any]:
+        """Compute per-owner Commitment Reliability Scorecards & cumulative Meeting Cost/ROI."""
+        tasks = database.get_all_tasks()
+        meetings = database.get_all_meetings()
+        today = datetime.date.today()
+
+        owner_data: Dict[str, Dict[str, Any]] = {}
+        for t in tasks:
+            owner = t.get("owner") or "Unassigned"
+            if owner in {"Unassigned", "Team"}:
+                continue
+            entry = owner_data.setdefault(owner, {
+                "owner": owner, "total": 0, "completed": 0, "open": 0,
+                "blocked": 0, "overdue": 0, "active_hours": 0,
+            })
+            entry["total"] += 1
+            if t.get("status") == "Completed":
+                entry["completed"] += 1
+            else:
+                entry["open"] += 1
+                entry["active_hours"] += int(t.get("estimated_hours") or 4)
+                if t.get("status") == "Blocked":
+                    entry["blocked"] += 1
+                try:
+                    if datetime.date.fromisoformat(str(t.get("deadline", ""))) < today:
+                        entry["overdue"] += 1
+                except Exception:
+                    pass
+
+        scorecards = []
+        for d in owner_data.values():
+            comp_rate = round((d["completed"] / max(d["total"], 1)) * 100, 1)
+            on_time_rate = round(((d["total"] - d["overdue"]) / max(d["total"], 1)) * 100, 1)
+            reliability = int(round(min(99, max(35, on_time_rate * 0.6 + comp_rate * 0.4 - d["blocked"] * 6))))
+            grade = "A+" if reliability >= 92 else ("A" if reliability >= 84 else ("B+" if reliability >= 74 else ("B" if reliability >= 64 else "C")))
+            scorecards.append({
+                **d,
+                "completion_rate": comp_rate,
+                "on_time_rate": on_time_rate,
+                "reliability_score": reliability,
+                "grade": grade,
+                "capacity_percent": int(round((d["active_hours"] / 16.0) * 100)),
+            })
+        scorecards.sort(key=lambda x: x["reliability_score"], reverse=True)
+
+        # Cumulative meeting cost & ROI stats
+        total_cost = 0.0
+        roi_scores = []
+        verdict_counts: Dict[str, int] = {}
+        for m in meetings:
+            cost = float(m.get("estimated_cost") or 0.0)
+            if cost <= 0:
+                att = max(len(m.get("speakers") or []), 3)
+                dur = int(m.get("duration_minutes") or 25)
+                cost = round(att * 85.0 * (dur / 60.0), 2)
+            total_cost += cost
+            roi = int(m.get("roi_score") or 82)
+            roi_scores.append(roi)
+            verdict = m.get("chbae_verdict") or "Productive Execution Sync"
+            verdict_counts[verdict] = verdict_counts.get(verdict, 0) + 1
+
+        avg_roi = int(round(sum(roi_scores) / max(len(roi_scores), 1))) if roi_scores else 82
+
+        return {
+            "scorecards": scorecards,
+            "meeting_roi": {
+                "total_estimated_cost": round(total_cost, 2),
+                "avg_roi_score": avg_roi,
+                "meetings_counted": len(meetings),
+                "verdict_breakdown": verdict_counts,
+            },
+        }

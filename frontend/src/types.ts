@@ -67,6 +67,7 @@ export interface EnrichedTask {
 
 export interface PipelineResult {
   transcript: string;
+  human_notes?: string;
   speakers: string[];
   speaker_stats?: SpeakerStat[];
   estimated_duration_minutes?: number;
@@ -79,6 +80,14 @@ export interface PipelineResult {
   health_breakdown?: HealthBreakdownItem[];
   sentiment_label?: string;
   sentiment_score?: number;
+  estimated_cost?: number;
+  currency?: string;
+  roi_score?: number;
+  chbae_verdict?: string;
+  cost_per_decision?: number;
+  pii_redacted_count?: number;
+  pii_redacted_breakdown?: Record<string, number>;
+  engine_used?: string;
   followup_agenda?: string[];
   followup_digest?: string;
   memory_matches?: MemoryMatch[];
@@ -99,6 +108,7 @@ export interface MeetingRecord {
   title: string;
   date: string;
   transcript: string;
+  human_notes?: string;
   summary: string;
   decisions: string[];
   risks?: string[];
@@ -111,6 +121,12 @@ export interface MeetingRecord {
   sentiment_label?: string;
   sentiment_score?: number;
   duration_minutes?: number;
+  estimated_cost?: number;
+  currency?: string;
+  roi_score?: number;
+  chbae_verdict?: string;
+  pii_redacted_count?: number;
+  engine_used?: string;
   overall_confidence?: number;
   followup_agenda?: string[];
   followup_digest?: string;
@@ -164,6 +180,31 @@ export interface RebalanceSuggestion {
   to_load_before: number;
 }
 
+export interface OwnerScorecard {
+  owner: string;
+  total: number;
+  completed: number;
+  open: number;
+  blocked: number;
+  overdue: number;
+  active_hours: number;
+  completion_rate: number;
+  on_time_rate: number;
+  reliability_score: number;
+  grade: string;
+  capacity_percent: number;
+}
+
+export interface AccountabilityData {
+  scorecards: OwnerScorecard[];
+  meeting_roi: {
+    total_estimated_cost: number;
+    avg_roi_score: number;
+    meetings_counted: number;
+    verdict_breakdown: Record<string, number>;
+  };
+}
+
 export interface CrossMeetingRecap {
   total_previous_tasks: number;
   completed_count: number;
@@ -209,7 +250,9 @@ export interface DashboardStats {
   total_reminders?: number;
   sent_reminders?: number;
   avg_health_score?: number;
+  engine_label?: string;
   rebalance_suggestion?: RebalanceSuggestion | null;
+  accountability?: AccountabilityData;
   cross_meeting_recap: CrossMeetingRecap;
 }
 
@@ -232,6 +275,116 @@ export interface SearchQueryResponse {
   meetings: MeetingRecord[];
   decisions: DecisionRecord[];
   total_hits: number;
+}
+
+export interface KnowledgeGraphNode {
+  id: string;
+  label: string;
+  type: 'meeting' | 'person' | 'decision' | 'task' | 'blocker';
+  meta: Record<string, any>;
+}
+
+export interface KnowledgeGraphEdge {
+  source: string;
+  target: string;
+  relation: string;
+  weight: number;
+}
+
+export interface KnowledgeGraphData {
+  nodes: KnowledgeGraphNode[];
+  edges: KnowledgeGraphEdge[];
+  stats: Record<string, number>;
+}
+
+export interface PreMeetingBrief {
+  topic: string;
+  generated_at: string;
+  participants: string[];
+  attendee_dossiers: {
+    name: string;
+    open_count: number;
+    blocked_count: number;
+    overdue_count: number;
+    estimated_hours: number;
+    capacity_percent: number;
+    status: string;
+    top_items: { id: string; task: string; deadline: string; status: string; priority: string }[];
+  }[];
+  related_meetings: { id: string; title: string; date: string; health_score: number; summary: string }[];
+  related_decisions: DecisionRecord[];
+  recurring_blockers: { topic: string; count: number; severity?: string }[];
+  open_questions: string[];
+  talking_points: string[];
+  brief_text: string;
+}
+
+export interface MeetingCompareData {
+  meeting_a: {
+    id: string; title: string; date: string; health_score: number; sentiment: string;
+    roi_score: number; estimated_cost: number; decisions: string[]; risks: string[];
+    tasks_count: number; speakers: string[];
+  };
+  meeting_b: {
+    id: string; title: string; date: string; health_score: number; sentiment: string;
+    roi_score: number; estimated_cost: number; decisions: string[]; risks: string[];
+    tasks_count: number; speakers: string[];
+  };
+  diff: {
+    health_delta: number; roi_delta: number; similarity_percent: number;
+    shared_topics: string[]; resolved_risks: string[]; persistent_risks: string[];
+    new_risks: string[]; new_participants: string[]; departed_participants: string[];
+  };
+}
+
+export interface EngineSettings {
+  provider: 'local' | 'gemini' | 'openai' | 'ollama';
+  has_api_key: boolean;
+  api_key_preview: string;
+  model: string;
+  ollama_url: string;
+  default_redact_pii: boolean;
+  default_hourly_rate: number;
+  default_currency: '$' | '₹' | '€';
+  engine_label: string;
+}
+
+export interface WebhookRecord {
+  id: string;
+  name: string;
+  provider: 'slack' | 'discord' | 'teams' | 'custom';
+  url: string;
+  events: string[];
+  enabled: boolean;
+  last_status: string;
+  last_fired_at?: string | null;
+  created_at: string;
+}
+
+export interface WebhookLogRecord {
+  id: string;
+  webhook_id: string;
+  webhook_name: string;
+  provider: string;
+  event: string;
+  status_code: number;
+  success: boolean;
+  response_preview: string;
+  fired_at: string;
+}
+
+export interface LiveCoachMetrics {
+  elapsed_seconds: number;
+  estimated_cost: number;
+  currency: string;
+  attendees: number;
+  hourly_rate: number;
+  talk_ratios: Record<string, number>;
+  decisions: number;
+  actions: number;
+  risks: number;
+  coaching: { level: 'positive' | 'warning' | 'alert' | 'info'; tip: string };
+  new_captions: string[];
 }
 
 export interface ToastMessage {

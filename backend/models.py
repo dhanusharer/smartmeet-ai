@@ -28,6 +28,12 @@ class MeetingInput(BaseModel):
     transcript: Optional[str] = None
     speakers: Optional[List[str]] = Field(default_factory=lambda: ["Rahul", "Priya", "Alex"])
     mode: Optional[str] = "upload"  # upload, extension, demo, mic, tab
+    human_notes: Optional[str] = None  # Granola-style shorthand steering notes
+    hourly_rate: Optional[float] = None
+    attendee_count: Optional[int] = None
+    currency: Optional[str] = None
+    redact_pii: Optional[bool] = None
+    use_llm: Optional[bool] = None
 
 
 class SpeechOutput(BaseModel):
@@ -152,6 +158,59 @@ class CopilotChatRequest(BaseModel):
 
 class SearchQueryRequest(BaseModel):
     query: str
+
+
+# ===================== v4.0 NEW MODELS =====================
+
+class PreMeetingBriefRequest(BaseModel):
+    topic: str = "Sprint Sync"
+    participants: List[str] = Field(default_factory=list)
+
+
+class WebhookCreateRequest(BaseModel):
+    name: str
+    provider: str = "slack"  # slack, discord, teams, custom
+    url: str
+    events: List[str] = Field(default_factory=lambda: ["meeting.completed", "tasks.approved"])
+    enabled: bool = True
+
+
+class WebhookToggleRequest(BaseModel):
+    enabled: bool
+
+
+class EngineSettingsUpdate(BaseModel):
+    provider: Optional[str] = None  # local, gemini, openai, ollama
+    api_key: Optional[str] = None
+    model: Optional[str] = None
+    ollama_url: Optional[str] = None
+    default_redact_pii: Optional[bool] = None
+    default_hourly_rate: Optional[float] = None
+    default_currency: Optional[str] = None  # $, ₹, €
+
+
+class PrivacyPreviewRequest(BaseModel):
+    text: str
+
+
+class GraphNode(BaseModel):
+    id: str
+    label: str
+    type: str  # meeting, person, decision, task, blocker
+    meta: Dict[str, Any] = Field(default_factory=dict)
+
+
+class GraphEdge(BaseModel):
+    source: str
+    target: str
+    relation: str  # OWNED_BY, DECIDED_IN, GENERATED, BLOCKS, SIMILAR_TO, PARTICIPATED_IN
+    weight: float = 1.0
+
+
+class KnowledgeGraphResponse(BaseModel):
+    nodes: List[GraphNode] = Field(default_factory=list)
+    edges: List[GraphEdge] = Field(default_factory=list)
+    stats: Dict[str, int] = Field(default_factory=dict)
 
 
 class CrossMeetingRecap(BaseModel):

@@ -134,7 +134,7 @@ export const AnalyticsPanel: React.FC<AnalyticsPanelProps> = ({
           </p>
         </div>
 
-        <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
+        <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }} className="no-print">
           <button
             onClick={() => setShowBriefModal(true)}
             className="btn-primary-dark"
@@ -142,6 +142,7 @@ export const AnalyticsPanel: React.FC<AnalyticsPanelProps> = ({
           >
             ✨ AI Executive Brief
           </button>
+          <button onClick={() => window.print()} className="btn-outline-linen">🖨️ Save PDF</button>
           <button onClick={exportCSV} className="btn-outline-linen">⬇ CSV</button>
           <button onClick={exportJSON} className="btn-outline-linen">⬇ JSON</button>
           <a href={getTasksIcsUrl()} className="btn-outline-linen" style={{ textDecoration: 'none' }}>📅 .ICS Calendar</a>
@@ -340,6 +341,65 @@ export const AnalyticsPanel: React.FC<AnalyticsPanelProps> = ({
           </div>
         </div>
       </div>
+
+      {/* v4.0 TEAM COMMITMENT ACCOUNTABILITY SCORECARDS & MEETING ROI */}
+      {stats?.accountability && (
+        <div style={{ display: 'grid', gridTemplateColumns: '1.5fr 1fr', gap: '18px', marginBottom: '24px' }}>
+          <div style={{ background: 'var(--color-surface-subtle)', border: '1px solid var(--color-soft-linen)', borderRadius: '14px', padding: '18px' }}>
+            <div style={{ fontSize: '12.5px', fontWeight: 800, color: 'var(--color-stone)', textTransform: 'uppercase', marginBottom: '12px' }}>
+              🏆 Team Commitment Accountability Scorecards
+            </div>
+            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(175px, 1fr))', gap: '10px' }}>
+              {stats.accountability.scorecards.map((sc) => (
+                <div key={sc.owner} style={{ background: 'var(--color-paper-white)', border: '1px solid var(--color-soft-linen)', borderRadius: '10px', padding: '12px' }}>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '6px' }}>
+                    <strong style={{ fontSize: '14px', color: 'var(--color-ink-black)' }}>{sc.owner}</strong>
+                    <span style={{
+                      fontSize: '12px', fontWeight: 900, padding: '2px 8px', borderRadius: '6px',
+                      background: sc.grade.startsWith('A') ? 'rgba(16,185,129,0.16)' : sc.grade.startsWith('B') ? 'rgba(37,99,235,0.14)' : 'rgba(239,68,68,0.14)',
+                      color: sc.grade.startsWith('A') ? '#059669' : sc.grade.startsWith('B') ? '#2563eb' : '#dc2626',
+                    }}>
+                      {sc.grade} ({sc.reliability_score}%)
+                    </span>
+                  </div>
+                  <div style={{ fontSize: '11.5px', color: 'var(--color-stone)', lineHeight: 1.55 }}>
+                    On-Time: <strong>{sc.on_time_rate}%</strong> • Done: <strong>{sc.completed}/{sc.total}</strong><br />
+                    Load: <strong>{sc.active_hours}h</strong> ({sc.capacity_percent}%) {sc.blocked > 0 ? `• 🔴 ${sc.blocked} blocked` : ''}
+                  </div>
+                </div>
+              ))}
+            </div>
+          </div>
+
+          <div style={{ background: 'linear-gradient(135deg, #0f172a 0%, #1e293b 100%)', color: '#ffffff', borderRadius: '14px', padding: '18px' }}>
+            <div style={{ fontSize: '11.5px', fontWeight: 800, color: '#38bdf8', textTransform: 'uppercase', marginBottom: '10px' }}>
+              💰 Meeting Cost & CHBAE Efficiency ROI
+            </div>
+            <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: '12px' }}>
+              <div>
+                <div style={{ fontSize: '11px', color: '#94a3b8' }}>Cumulative Analyzed Spend</div>
+                <div style={{ fontSize: '26px', fontWeight: 900, color: '#fbbf24' }}>
+                  ${stats.accountability.meeting_roi.total_estimated_cost.toFixed(0)}
+                </div>
+              </div>
+              <div style={{ textAlign: 'right' }}>
+                <div style={{ fontSize: '11px', color: '#94a3b8' }}>Avg Meeting ROI</div>
+                <div style={{ fontSize: '26px', fontWeight: 900, color: '#34d399' }}>
+                  {stats.accountability.meeting_roi.avg_roi_score}%
+                </div>
+              </div>
+            </div>
+            <div style={{ display: 'flex', flexDirection: 'column', gap: '5px', fontSize: '12px' }}>
+              {Object.entries(stats.accountability.meeting_roi.verdict_breakdown).map(([verdict, count]) => (
+                <div key={verdict} style={{ display: 'flex', justifyContent: 'space-between', background: 'rgba(255,255,255,0.08)', padding: '5px 10px', borderRadius: '6px' }}>
+                  <span>{verdict}</span>
+                  <strong style={{ color: '#7dd3fc' }}>{count} sync(s)</strong>
+                </div>
+              ))}
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* PERSISTED AUTOMATED REMINDER SCHEDULER */}
       <div style={{ marginBottom: '12px', display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '8px' }}>

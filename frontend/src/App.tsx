@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useCallback } from 'react';
+import React, { useState, useEffect, useCallback, useMemo } from 'react';
 import { Header } from './components/Header';
 import { MeetingUpload } from './components/MeetingUpload';
 import { HumanApprovalModal } from './components/HumanApprovalModal';
@@ -7,6 +7,8 @@ import { CrossMeetingIntelligence } from './components/CrossMeetingIntelligence'
 import { AnalyticsPanel } from './components/AnalyticsPanel';
 import { MeetingSearchModal } from './components/MeetingSearchModal';
 import { AiExecutionCopilot } from './components/AiExecutionCopilot';
+import { PreMeetingBriefModal } from './components/PreMeetingBriefModal';
+import { SettingsIntegrationsModal } from './components/SettingsIntegrationsModal';
 import { ToastContainer } from './components/Toast';
 
 import {
@@ -16,6 +18,7 @@ import {
   fetchDecisions,
   fetchReminders,
   fetchDashboardStats,
+  fetchKnowledgeGraph,
 } from './services/api';
 import {
   MeetingResponse,
@@ -24,6 +27,7 @@ import {
   DecisionRecord,
   ReminderRecord,
   DashboardStats,
+  KnowledgeGraphData,
   ToastMessage,
 } from './types';
 
@@ -41,12 +45,14 @@ export default function App() {
   const [meetings, setMeetings] = useState<MeetingRecord[]>([]);
   const [decisions, setDecisions] = useState<DecisionRecord[]>([]);
   const [reminders, setReminders] = useState<ReminderRecord[]>([]);
+  const [knowledgeGraph, setKnowledgeGraph] = useState<KnowledgeGraphData | null>(null);
   const [isSearchOpen, setIsSearchOpen] = useState<boolean>(false);
   const [isCopilotOpen, setIsCopilotOpen] = useState<boolean>(false);
+  const [isPreBriefOpen, setIsPreBriefOpen] = useState<boolean>(false);
+  const [isStudioOpen, setIsStudioOpen] = useState<boolean>(false);
   const [toasts, setToasts] = useState<ToastMessage[]>([]);
   const [pendingMeeting, setPendingMeeting] = useState<MeetingResponse | null>(null);
 
-  // Sync theme attribute on document
   useEffect(() => {
     document.documentElement.setAttribute('data-theme', theme);
     localStorage.setItem('smartmeet-theme', theme);
@@ -68,12 +74,13 @@ export default function App() {
       const health = await checkApiHealth();
       setApiOnline(health.online);
 
-      const [tData, mData, dData, rData, sData] = await Promise.all([
+      const [tData, mData, dData, rData, sData, gData] = await Promise.all([
         fetchTasks(),
         fetchMeetings(),
         fetchDecisions(),
         fetchReminders(),
         fetchDashboardStats(),
+        fetchKnowledgeGraph(),
       ]);
 
       setTasks(tData);
@@ -81,6 +88,7 @@ export default function App() {
       setDecisions(dData);
       setReminders(rData);
       if (sData) setStats(sData);
+      if (gData) setKnowledgeGraph(gData);
     } catch (err) {
       console.error('Error refreshing SmartMeet data:', err);
     }
@@ -90,7 +98,6 @@ export default function App() {
     loadData();
   }, [loadData]);
 
-  // Global keyboard shortcuts: ⌘K Search, ⌘J Copilot, Esc close
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
@@ -102,11 +109,20 @@ export default function App() {
       } else if (e.key === 'Escape') {
         setIsSearchOpen(false);
         setIsCopilotOpen(false);
+        setIsPreBriefOpen(false);
+        setIsStudioOpen(false);
       }
     };
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
   }, []);
+
+  const availablePeople = useMemo(() => {
+    const set = new Set<string>();
+    tasks.forEach((t) => t.owner && t.owner !== 'Unassigned' && t.owner !== 'Team' && set.add(t.owner));
+    meetings.forEach((m) => (m.speakers || []).forEach((s) => set.add(s)));
+    return Array.from(set);
+  }, [tasks, meetings]);
 
   const handlePipelineComplete = async (data: MeetingResponse) => {
     setPendingMeeting(data);
@@ -139,6 +155,8 @@ export default function App() {
         onToggleTheme={() => setTheme((prev) => (prev === 'light' ? 'dark' : 'light'))}
         onOpenSearch={() => setIsSearchOpen(true)}
         onOpenCopilot={() => setIsCopilotOpen(true)}
+        onOpenPreBrief={() => setIsPreBriefOpen(true)}
+        onOpenStudio={() => setIsStudioOpen(true)}
       />
 
       <main style={{ width: '100%', padding: '0 24px' }}>
@@ -146,6 +164,7 @@ export default function App() {
           <MeetingUpload
             onPipelineComplete={handlePipelineComplete}
             onJumpToApproval={() => setActiveTab('approval')}
+            onOpenPreBrief={() => setIsPreBriefOpen(true)}
             onNotify={notify}
           />
         )}
@@ -166,7 +185,7 @@ export default function App() {
               </div>
               <h3 className="heading-md" style={{ marginBottom: '8px' }}>Approval Queue Clear</h3>
               <p className="body-subtext" style={{ fontSize: '15px', marginBottom: '22px' }}>
-                All processed meetings have been verified. Capture a live call, upload a transcript file, or run a 1-click scenario to review newly extracted items.
+                All processed meetings have been verified. Capture a live call, drop a transcript file, or launch a scenario to review newly extracted items.
               </p>
               <div style={{ display: 'flex', gap: '12px', justifyContent: 'center', flexWrap: 'wrap' }}>
                 <button className="btn-primary-dark" onClick={() => setActiveTab('capture')}>
@@ -188,6 +207,7 @@ export default function App() {
             recap={stats?.cross_meeting_recap || null}
             meetings={meetings}
             decisions={decisions}
+            knowledgeGraph={knowledgeGraph}
             onRefresh={loadData}
             onNotify={notify}
           />
@@ -216,6 +236,20 @@ export default function App() {
         onClose={() => setIsCopilotOpen(false)}
         tasks={tasks}
         onDataMutated={loadData}
+        onNotify={notify}
+      />
+
+      <PreMeetingBriefModal
+        isOpen={isPreBriefOpen}
+        onClose={() => setIsPreBriefOpen(false)}
+        availablePeople={availablePeople}
+        onNotify={notify}
+      />
+
+      <SettingsIntegrationsModal
+        isOpen={isStudioOpen}
+        onClose={() => setIsStudioOpen(false)}
+        onSettingsChanged={loadData}
         onNotify={notify}
       />
 

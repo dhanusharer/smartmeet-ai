@@ -78,6 +78,13 @@ def init_db():
         "overall_confidence": "REAL DEFAULT 0.92",
         "followup_agenda": "TEXT DEFAULT '[]'",
         "followup_digest": "TEXT DEFAULT ''",
+        "human_notes": "TEXT DEFAULT ''",
+        "estimated_cost": "REAL DEFAULT 0.0",
+        "currency": "TEXT DEFAULT '$'",
+        "roi_score": "INTEGER DEFAULT 82",
+        "chbae_verdict": "TEXT DEFAULT 'Productive Execution Sync'",
+        "pii_redacted_count": "INTEGER DEFAULT 0",
+        "engine_used": "TEXT DEFAULT 'Local 11-Agent Engine'",
         "created_at": "TEXT",
     })
 
@@ -169,6 +176,37 @@ def init_db():
         "priority": "TEXT DEFAULT 'Medium'",
         "scheduled_for": "TEXT",
     })
+
+    # Create Outbound Webhooks table (v4.0)
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS webhooks (
+            id TEXT PRIMARY KEY,
+            name TEXT NOT NULL,
+            provider TEXT NOT NULL DEFAULT 'slack',
+            url TEXT NOT NULL,
+            events TEXT NOT NULL DEFAULT '["meeting.completed","tasks.approved"]',
+            enabled INTEGER NOT NULL DEFAULT 1,
+            last_status TEXT DEFAULT 'Never Fired',
+            last_fired_at TEXT,
+            created_at TEXT
+        )
+    """)
+
+    # Create Webhook Delivery Logs table (v4.0)
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS webhook_logs (
+            id TEXT PRIMARY KEY,
+            webhook_id TEXT,
+            webhook_name TEXT,
+            provider TEXT,
+            event TEXT NOT NULL,
+            status_code INTEGER DEFAULT 0,
+            success INTEGER DEFAULT 0,
+            response_preview TEXT,
+            fired_at TEXT,
+            FOREIGN KEY (webhook_id) REFERENCES webhooks (id)
+        )
+    """)
 
     conn.commit()
 
@@ -579,8 +617,9 @@ def save_meeting(meeting: Dict[str, Any]):
             id, title, date, transcript, summary, decisions, risks, completed_work,
             speakers, speaker_stats, questions, health_score, health_breakdown,
             sentiment_label, sentiment_score, duration_minutes, overall_confidence,
-            followup_agenda, followup_digest, created_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            followup_agenda, followup_digest, human_notes, estimated_cost, currency,
+            roi_score, chbae_verdict, pii_redacted_count, engine_used, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     """, (
         meeting["id"],
         meeting["title"],
@@ -601,6 +640,13 @@ def save_meeting(meeting: Dict[str, Any]):
         float(meeting.get("overall_confidence", 0.92)),
         json.dumps(meeting.get("followup_agenda", [])),
         meeting.get("followup_digest", ""),
+        meeting.get("human_notes", ""),
+        float(meeting.get("estimated_cost", 0.0)),
+        meeting.get("currency", "$"),
+        int(meeting.get("roi_score", 82)),
+        meeting.get("chbae_verdict", "Productive Execution Sync"),
+        int(meeting.get("pii_redacted_count", 0)),
+        meeting.get("engine_used", "Local 11-Agent Engine"),
         meeting.get("created_at") or now_iso,
     ))
 
@@ -949,6 +995,146 @@ def mark_reminder_sent(reminder_id: str) -> Optional[Dict[str, Any]]:
     rem["status"] = "Sent"
     rem["sent_at"] = now_iso
     return rem
+
+
+# ===================== WEBHOOKS CRUD (v4.0) =====================
+
+def get_webhooks() -> List[Dict[str, Any]]:
+    init_db()
+    conn = get_db_connection()
+    cursor = conn.cursor()
+    cursor.execute("SELECT * FROM webhooks ORDER BY created_at DESC")
+    rows = cursor.fetchall()
+    conn.close()
+    res = []
+    for r in rows:
+        item = dict(r)
+        item["events"] = _json_loads_safe(item.get("events"), [])
+        item["enabled"] = bool(item.get("enabled", 1))
+        res.append(item)
+    return res
+
+
+def get_webhook_by_id(webhook_id: str) -> Optional[Dict[str, Any]]:
+    init_db()
+    conn = get_db_connection()
+    cursor = conn.cursor()
+    cursor.execute("SELECT * FROM webhooks WHERE id = ?", (webhook_id,))
+    row = cursor.fetchone()
+    conn.close()
+    if not row:
+        return None
+    item = dict(row)
+    item["events"] = _json_loads_safe(item.get("events"), [])
+    item["enabled"] = bool(item.get("enabled", 1))
+    return item
+
+
+def create_webhook(wh: Dict[str, Any]) -> Dict[str, Any]:
+    init_db()
+    conn = get_db_connection()
+    cursor = conn.cursor()
+    wid = wh.get("id") or f"wh-{uuid.uuid4().hex[:6]}"
+    now_iso = datetime.datetime.now().isoformat(timespec="seconds")
+    record = {
+        "id": wid,
+        "name": wh["name"],
+        "provider": wh.get("provider", "slack"),
+        "url": wh["url"],
+        "events": wh.get("events") or ["meeting.completed", "tasks.approved"],
+        "enabled": bool(wh.get("enabled", True)),
+        "last_status": "Never Fired",
+        "last_fired_at": None,
+        "created_at": now_iso,
+    }
+    cursor.execute("""
+        INSERT INTO webhooks (id, name, provider, url, events, enabled, last_status, last_fired_at, created_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+    """, (
+        record["id"], record["name"], record["provider"], record["url"],
+        json.dumps(record["events"]), 1 if record["enabled"] else 0,
+        record["last_status"], record["last_fired_at"], record["created_at"],
+    ))
+    conn.commit()
+    conn.close()
+    return record
+
+
+def toggle_webhook(webhook_id: str, enabled: bool) -> Optional[Dict[str, Any]]:
+    init_db()
+    conn = get_db_connection()
+    cursor = conn.cursor()
+    cursor.execute("UPDATE webhooks SET enabled = ? WHERE id = ?", (1 if enabled else 0, webhook_id))
+    conn.commit()
+    conn.close()
+    return get_webhook_by_id(webhook_id)
+
+
+def delete_webhook(webhook_id: str) -> bool:
+    init_db()
+    conn = get_db_connection()
+    cursor = conn.cursor()
+    cursor.execute("DELETE FROM webhook_logs WHERE webhook_id = ?", (webhook_id,))
+    cursor.execute("DELETE FROM webhooks WHERE id = ?", (webhook_id,))
+    deleted = cursor.rowcount > 0
+    conn.commit()
+    conn.close()
+    return deleted
+
+
+def log_webhook_delivery(
+    webhook_id: str,
+    webhook_name: str,
+    provider: str,
+    event: str,
+    status_code: int,
+    success: bool,
+    response_preview: str,
+) -> Dict[str, Any]:
+    init_db()
+    conn = get_db_connection()
+    cursor = conn.cursor()
+    now_iso = datetime.datetime.now().isoformat(timespec="seconds")
+    lid = f"wl-{uuid.uuid4().hex[:6]}"
+    status_label = f"HTTP {status_code} ({'OK' if success else 'Failed'})" if status_code else f"Error: {response_preview[:40]}"
+
+    cursor.execute("""
+        INSERT INTO webhook_logs (id, webhook_id, webhook_name, provider, event, status_code, success, response_preview, fired_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+    """, (lid, webhook_id, webhook_name, provider, event, status_code, 1 if success else 0, response_preview[:240], now_iso))
+
+    cursor.execute(
+        "UPDATE webhooks SET last_status = ?, last_fired_at = ? WHERE id = ?",
+        (status_label, now_iso, webhook_id),
+    )
+    conn.commit()
+    conn.close()
+    return {
+        "id": lid,
+        "webhook_id": webhook_id,
+        "webhook_name": webhook_name,
+        "provider": provider,
+        "event": event,
+        "status_code": status_code,
+        "success": success,
+        "response_preview": response_preview[:240],
+        "fired_at": now_iso,
+    }
+
+
+def get_webhook_logs(limit: int = 20) -> List[Dict[str, Any]]:
+    init_db()
+    conn = get_db_connection()
+    cursor = conn.cursor()
+    cursor.execute("SELECT * FROM webhook_logs ORDER BY fired_at DESC LIMIT ?", (limit,))
+    rows = cursor.fetchall()
+    conn.close()
+    res = []
+    for r in rows:
+        item = dict(r)
+        item["success"] = bool(item.get("success", 0))
+        res.append(item)
+    return res
 
 
 # Initialize tables on module load

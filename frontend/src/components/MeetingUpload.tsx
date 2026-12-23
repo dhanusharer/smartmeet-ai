@@ -1,10 +1,11 @@
 import React, { useState, useRef, useEffect, useMemo } from 'react';
-import { runOrchestration, uploadMeeting, fetchLiveCaptions } from '../services/api';
-import { MeetingResponse } from '../types';
+import { runOrchestration, uploadMeeting, fetchLiveCaptions, getLiveMeetingWsUrl } from '../services/api';
+import { MeetingResponse, LiveCoachMetrics } from '../types';
 
 interface MeetingUploadProps {
   onPipelineComplete: (res: MeetingResponse) => void;
   onJumpToApproval: () => void;
+  onOpenPreBrief?: () => void;
   onNotify: (type: 'success' | 'info' | 'warning' | 'error', title: string, detail?: string) => void;
 }
 
@@ -115,11 +116,15 @@ const DEMO_SCENARIOS = [
 export const MeetingUpload: React.FC<MeetingUploadProps> = ({
   onPipelineComplete,
   onJumpToApproval,
+  onOpenPreBrief,
   onNotify,
 }) => {
   const [mode, setMode] = useState<'tab' | 'mic' | 'upload' | 'demo'>('demo');
   const [isRecording, setIsRecording] = useState(false);
   const [transcript, setTranscript] = useState('');
+  const [humanNotes, setHumanNotes] = useState('');
+  const [showNotesBox, setShowNotesBox] = useState(false);
+  const [redactPii, setRedactPii] = useState(false);
   const [title, setTitle] = useState('');
   const [uploadedFile, setUploadedFile] = useState<File | null>(null);
   const [isDragOver, setIsDragOver] = useState(false);
@@ -127,6 +132,14 @@ export const MeetingUpload: React.FC<MeetingUploadProps> = ({
   const [currentAgent, setCurrentAgent] = useState<string | null>(null);
   const [activeStepIndex, setActiveStepIndex] = useState<number>(0);
   const [lastResult, setLastResult] = useState<MeetingResponse | null>(null);
+
+  // v4.0 Real-Time WebSocket Live Meeting Coach HUD state
+  const [wsConnected, setWsConnected] = useState(false);
+  const [coachAttendees, setCoachAttendees] = useState(4);
+  const [coachRate, setCoachRate] = useState(85);
+  const [coachCurrency, setCoachCurrency] = useState<'$' | '₹' | '€'>('$');
+  const [coachMetrics, setCoachMetrics] = useState<LiveCoachMetrics | null>(null);
+  const wsRef = useRef<WebSocket | null>(null);
 
   // Speaker Studio State
   const [currentSpeaker, setCurrentSpeaker] = useState('Alex');
@@ -180,6 +193,9 @@ export const MeetingUpload: React.FC<MeetingUploadProps> = ({
               setCustomSpeakers((prev) => (prev.includes(speaker) ? prev : [...prev, speaker]));
             }
             setSpokenLines((prev) => [...prev, `${speaker}: ${text}`]);
+            if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
+              wsRef.current.send(JSON.stringify({ type: 'utterance', speaker, text }));
+            }
           }
           setMicLiveText('');
         } else {
@@ -207,9 +223,57 @@ export const MeetingUpload: React.FC<MeetingUploadProps> = ({
     };
   }, []);
 
-  // Poll backend /api/live-captions when in tab capture mode or actively recording
+  // v4.0 Bidirectional WebSocket Live Meeting Coach & Instant Caption Stream
+  const toggleLiveCoachWs = () => {
+    if (wsRef.current) {
+      wsRef.current.close();
+      wsRef.current = null;
+      setWsConnected(false);
+      onNotify('info', 'Live Coach Disconnected', 'Final burn-rate & coaching metrics locked.');
+      return;
+    }
+    try {
+      const ws = new WebSocket(getLiveMeetingWsUrl());
+      ws.onopen = () => {
+        setWsConnected(true);
+        ws.send(JSON.stringify({ type: 'config', attendees: coachAttendees, hourly_rate: coachRate, currency: coachCurrency }));
+        onNotify('success', 'WebSocket Coach Active', 'Streaming live burn-rate cost, talk ratios & coaching nudges.');
+      };
+      ws.onmessage = (evt) => {
+        try {
+          const data: LiveCoachMetrics = JSON.parse(evt.data);
+          setCoachMetrics(data);
+          if (data.new_captions && data.new_captions.length > 0) {
+            const parsedLines: string[] = [];
+            data.new_captions.forEach((rawLine) => {
+              const { speaker, text } = parseLineSpeakerAndText(rawLine, currentSpeakerRef.current);
+              if (text.trim()) parsedLines.push(`${speaker}: ${text}`);
+            });
+            if (parsedLines.length > 0) {
+              setSpokenLines((prev) => [...prev, ...parsedLines]);
+            }
+          }
+        } catch {}
+      };
+      ws.onclose = () => {
+        setWsConnected(false);
+        wsRef.current = null;
+      };
+      wsRef.current = ws;
+    } catch {
+      onNotify('error', 'WebSocket Unavailable', 'Ensure FastAPI server is running on port 8000.');
+    }
+  };
+
   useEffect(() => {
-    if (!isRecording && mode !== 'tab') return;
+    return () => {
+      if (wsRef.current) wsRef.current.close();
+    };
+  }, []);
+
+  // Fallback HTTP poll for captions only when WebSocket coach is not connected
+  useEffect(() => {
+    if (wsConnected || (!isRecording && mode !== 'tab')) return;
     const intervalId = setInterval(async () => {
       try {
         const data = await fetchLiveCaptions();
@@ -235,7 +299,7 @@ export const MeetingUpload: React.FC<MeetingUploadProps> = ({
       }
     }, 1500);
     return () => clearInterval(intervalId);
-  }, [isRecording, mode]);
+  }, [isRecording, mode, wsConnected]);
 
   // Real-time live transcript signal estimation (no fake static counts!)
   const liveSignals = useMemo(() => {
@@ -409,8 +473,14 @@ export const MeetingUpload: React.FC<MeetingUploadProps> = ({
     // Animate pipeline smoothly while invoking backend in parallel
     const apiPromise =
       runMode === 'upload' && file
-        ? uploadMeeting(meetingTitle, finalTranscript || undefined, file)
-        : runOrchestration(meetingTitle, finalTranscript, runMode);
+        ? uploadMeeting(meetingTitle, finalTranscript || undefined, file, humanNotes || undefined, redactPii)
+        : runOrchestration(meetingTitle, finalTranscript, runMode, {
+            human_notes: humanNotes || undefined,
+            redact_pii: redactPii,
+            hourly_rate: coachRate,
+            attendee_count: coachAttendees,
+            currency: coachCurrency,
+          });
 
     for (let i = 0; i < stages.length; i++) {
       setActiveStepIndex(i + 1);
@@ -451,14 +521,21 @@ export const MeetingUpload: React.FC<MeetingUploadProps> = ({
     <div className="fade-up" style={{ width: '100%', maxWidth: '1320px', margin: '0 auto' }}>
       {/* Hero Header */}
       <div style={{ textAlign: 'center', marginTop: '14px', marginBottom: '24px' }}>
-        <div className="announcement-pill" style={{ marginBottom: '12px' }}>
-          <span className="tag">11-Agent OS</span> Zero-Latency Local Intelligence + Relational SQLite Memory
+        <div style={{ display: 'flex', justifyContent: 'center', gap: '10px', flexWrap: 'wrap', marginBottom: '12px' }}>
+          <div className="announcement-pill">
+            <span className="tag">v4.0 Engine</span> 14-Agent OS • WebSocket Coach • Graph-RAG • PII Shield
+          </div>
+          {onOpenPreBrief && (
+            <button onClick={onOpenPreBrief} className="btn-outline-linen" style={{ borderRadius: '100px', borderColor: '#2563eb', color: '#2563eb' }}>
+              📋 Prepare Pre-Meeting Brief →
+            </button>
+          )}
         </div>
         <h1 className="display-headline" style={{ fontSize: '46px', marginBottom: '10px' }}>
           Your AI Chief of Staff for Every Meeting
         </h1>
-        <p className="body-subtext" style={{ maxWidth: '760px', margin: '0 auto', fontSize: '16px' }}>
-          Capture live Google Meet calls, drop `.vtt`/`.srt`/`.txt` transcripts, or launch a scenario — get verified action items, talk-time analytics, and cross-meeting memory in seconds.
+        <p className="body-subtext" style={{ maxWidth: '780px', margin: '0 auto', fontSize: '16px' }}>
+          Prep with grounded dossiers, track real-time burn-rate & coaching via WebSockets, blend your private Granola-style shorthand notes, and visualize your Knowledge Graph.
         </p>
       </div>
 
@@ -639,15 +716,16 @@ export const MeetingUpload: React.FC<MeetingUploadProps> = ({
           </div>
         )}
 
-        {/* Meeting Title Input */}
-        <div style={{ marginBottom: '14px' }}>
+        {/* Meeting Title Input + v4.0 Granola Notes & Privacy Controls */}
+        <div style={{ display: 'flex', gap: '10px', marginBottom: '14px', flexWrap: 'wrap', alignItems: 'center' }}>
           <input
             type="text"
             value={title}
             onChange={(e) => setTitle(e.target.value)}
             placeholder="Meeting Title (e.g. Sprint 13 Architecture & Release Sync)"
             style={{
-              width: '100%',
+              flex: 1,
+              minWidth: '260px',
               padding: '12px 16px',
               borderRadius: '10px',
               border: '1px solid var(--color-border-strong)',
@@ -657,7 +735,112 @@ export const MeetingUpload: React.FC<MeetingUploadProps> = ({
               fontWeight: 600,
             }}
           />
+          <button
+            type="button"
+            onClick={() => setShowNotesBox((s) => !s)}
+            className="btn-outline-linen"
+            style={{ padding: '11px 14px', borderColor: showNotesBox || humanNotes ? '#7c3aed' : undefined, color: showNotesBox || humanNotes ? '#7c3aed' : undefined }}
+          >
+            📝 Shorthand Notes {humanNotes ? '●' : ''}
+          </button>
+          <label
+            style={{
+              display: 'inline-flex', alignItems: 'center', gap: '6px', padding: '10px 13px', borderRadius: '8px',
+              border: `1px solid ${redactPii ? '#f59e0b' : 'var(--color-soft-linen)'}`,
+              background: redactPii ? 'rgba(245,158,11,0.12)' : 'var(--color-surface-subtle)',
+              fontSize: '12.5px', fontWeight: 700, cursor: 'pointer', color: redactPii ? '#d97706' : 'var(--color-ink-black)',
+            }}
+          >
+            <input type="checkbox" checked={redactPii} onChange={(e) => setRedactPii(e.target.checked)} />
+            🛡️ PII Shield
+          </label>
+          <button
+            type="button"
+            onClick={toggleLiveCoachWs}
+            style={{
+              padding: '11px 14px', borderRadius: '8px', fontSize: '12.5px', fontWeight: 800,
+              background: wsConnected ? '#dc2626' : '#0f172a', color: '#ffffff',
+              border: wsConnected ? '1px solid #f87171' : '1px solid #38bdf8',
+            }}
+          >
+            {wsConnected ? '⏹ Stop WS Coach' : '📡 Live Coach HUD'}
+          </button>
         </div>
+
+        {/* v4.0 REAL-TIME WEBSOCKET MEETING COACH & BURN-RATE HUD */}
+        {(wsConnected || coachMetrics) && (
+          <div style={{ background: 'linear-gradient(135deg, #0f172a 0%, #1e293b 100%)', color: '#ffffff', borderRadius: '12px', padding: '14px 18px', marginBottom: '16px', border: '1px solid #38bdf8' }}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '12px', marginBottom: '10px' }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap' }}>
+                <span style={{ fontSize: '11px', fontWeight: 800, color: wsConnected ? '#34d399' : '#94a3b8', textTransform: 'uppercase' }}>
+                  {wsConnected ? '● WS LIVE COACH CONNECTED' : '○ COACH LOCKED'}
+                </span>
+                <span style={{ fontSize: '16px', fontWeight: 900, color: '#38bdf8' }}>
+                  ⏱ {Math.floor((coachMetrics?.elapsed_seconds || 0) / 60)}:{String((coachMetrics?.elapsed_seconds || 0) % 60).padStart(2, '0')}
+                </span>
+                <span style={{ fontSize: '16px', fontWeight: 900, color: '#fbbf24' }}>
+                  💰 {coachMetrics?.currency || coachCurrency}{(coachMetrics?.estimated_cost ?? 0).toFixed(2)} burn
+                </span>
+              </div>
+
+              <div style={{ display: 'flex', gap: '8px', alignItems: 'center', fontSize: '12px' }}>
+                <label>Attendees:</label>
+                <input
+                  type="number" min={1} max={50} value={coachAttendees}
+                  onChange={(e) => {
+                    const v = Math.max(1, Number(e.target.value) || 1);
+                    setCoachAttendees(v);
+                    wsRef.current?.send(JSON.stringify({ type: 'config', attendees: v, hourly_rate: coachRate, currency: coachCurrency }));
+                  }}
+                  style={{ width: '50px', padding: '3px 6px', borderRadius: '5px', border: '1px solid #334155', background: '#0b1120', color: '#fff', fontSize: '12px' }}
+                />
+                <label>Rate:</label>
+                <select
+                  value={coachCurrency}
+                  onChange={(e) => {
+                    const c = e.target.value as '$' | '₹' | '€';
+                    setCoachCurrency(c);
+                    wsRef.current?.send(JSON.stringify({ type: 'config', attendees: coachAttendees, hourly_rate: coachRate, currency: c }));
+                  }}
+                  style={{ padding: '3px 6px', borderRadius: '5px', border: '1px solid #334155', background: '#0b1120', color: '#fff', fontSize: '12px' }}
+                >
+                  <option value="$">$</option>
+                  <option value="₹">₹</option>
+                  <option value="€">€</option>
+                </select>
+                <input
+                  type="number" min={10} max={20000} value={coachRate}
+                  onChange={(e) => {
+                    const r = Math.max(10, Number(e.target.value) || 85);
+                    setCoachRate(r);
+                    wsRef.current?.send(JSON.stringify({ type: 'config', attendees: coachAttendees, hourly_rate: r, currency: coachCurrency }));
+                  }}
+                  style={{ width: '64px', padding: '3px 6px', borderRadius: '5px', border: '1px solid #334155', background: '#0b1120', color: '#fff', fontSize: '12px' }}
+                />
+              </div>
+            </div>
+
+            <div style={{ fontSize: '12.5px', color: '#e2e8f0', background: 'rgba(255,255,255,0.08)', padding: '8px 12px', borderRadius: '8px' }}>
+              <strong>🤖 Live AI Coach:</strong> {coachMetrics?.coaching?.tip || 'Monitoring live speech balance and decision density...'}
+            </div>
+          </div>
+        )}
+
+        {/* v4.0 GRANOLA-STYLE PRIVATE HUMAN SHORTHAND NOTES */}
+        {showNotesBox && (
+          <div style={{ background: 'rgba(124, 58, 237, 0.06)', border: '1px solid rgba(124, 58, 237, 0.35)', borderRadius: '10px', padding: '12px 14px', marginBottom: '14px' }}>
+            <div style={{ fontSize: '12px', fontWeight: 800, color: '#7c3aed', marginBottom: '6px' }}>
+              📝 Private Steering Notes (Granola-Style Hybrid Synthesis)
+            </div>
+            <textarea
+              rows={2}
+              value={humanNotes}
+              onChange={(e) => setHumanNotes(e.target.value)}
+              placeholder="- Push back on new UI scope until failover passes&#10;- Make sure Kevin owns Redis retry alerts by Friday"
+              style={{ width: '100%', padding: '9px 11px', borderRadius: '8px', border: '1px solid var(--color-border-strong)', background: 'var(--color-paper-white)', color: 'var(--color-ink-black)', fontSize: '13px' }}
+            />
+          </div>
+        )}
 
         {/* UPLOAD / PASTE MODE WITH DRAG & DROP */}
         {mode === 'upload' && (

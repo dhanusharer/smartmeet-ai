@@ -156,15 +156,18 @@ export const HumanApprovalModal: React.FC<HumanApprovalModalProps> = ({
           >
             ✓ {pipelineResult?.validation_status || 'VALID'} ({Math.round((pipelineResult?.overall_confidence || 0.94) * 100)}% Confidence)
           </span>
-          <button onClick={copyDigest} className="btn-outline-linen">
+          <button onClick={copyDigest} className="btn-outline-linen no-print">
             📋 Copy Slack / Email Digest
+          </button>
+          <button onClick={() => window.print()} className="btn-outline-linen no-print">
+            🖨️ Save PDF
           </button>
           {meetingId && !meetingId.startsWith('m-sample') && (
             <a
               href={getMeetingMarkdownUrl(meetingId)}
               target="_blank"
               rel="noreferrer"
-              className="btn-outline-linen"
+              className="btn-outline-linen no-print"
               style={{ textDecoration: 'none' }}
             >
               ⬇ Export .MD
@@ -207,6 +210,21 @@ export const HumanApprovalModal: React.FC<HumanApprovalModalProps> = ({
               {pipelineResult?.estimated_duration_minutes && (
                 <span style={{ fontSize: '12px', color: '#cbd5e1' }}>
                   ⏱ ~{pipelineResult.estimated_duration_minutes} min • 👥 {pipelineResult.speakers?.length || 0} speakers
+                </span>
+              )}
+              {typeof pipelineResult?.roi_score === 'number' && (
+                <span style={{ fontSize: '11.5px', fontWeight: 700, padding: '3px 10px', borderRadius: '100px', background: 'rgba(16,185,129,0.2)', color: '#6ee7b7', border: '1px solid rgba(52,211,153,0.45)' }}>
+                  💰 ROI {pipelineResult.roi_score}% • {pipelineResult.chbae_verdict} ({pipelineResult.currency || '$'}{pipelineResult.estimated_cost ?? 0})
+                </span>
+              )}
+              {(pipelineResult?.pii_redacted_count || 0) > 0 && (
+                <span style={{ fontSize: '11.5px', fontWeight: 700, padding: '3px 10px', borderRadius: '100px', background: 'rgba(245,158,11,0.22)', color: '#fde68a', border: '1px solid rgba(251,191,36,0.5)' }}>
+                  🛡️ {pipelineResult.pii_redacted_count} PII Masked
+                </span>
+              )}
+              {pipelineResult?.engine_used && (
+                <span style={{ fontSize: '11px', color: '#94a3b8' }}>
+                  ⚡ {pipelineResult.engine_used}
                 </span>
               )}
               {healthBreakdown.length > 0 && (
